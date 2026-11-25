@@ -1,0 +1,96 @@
+# Location de voitures — projet DevOps / Cloud
+
+Projet du cours d'intégration du cloud, DevOps et conteneurisation (EFREI, S9).
+Sujet : une application de location de voitures avec réservations, découpée en microservices.
+
+| Palier | Contenu | État |
+|---|---|---|
+| 10/20 | Service `cars` (catalogue), image Docker, Docker Hub, Deployment + Service Kubernetes | en cours |
+| 12/20 | Gateway (Ingress ou Istio) | à faire |
+| 14/20 | Service `reservations`, qui appelle `cars` | à faire |
+| 16/20 | Base de données | à faire |
+
+## Le service `cars`
+
+Microservice REST en Java 21 / Spring Boot 4, données en mémoire (4 voitures au démarrage).
+
+| Méthode | Chemin | Rôle |
+|---|---|---|
+| `GET` | `/api/cars` | Liste les voitures (`?available=true` pour filtrer) |
+| `GET` | `/api/cars/{id}` | Une voiture, ou 404 |
+| `POST` | `/api/cars` | Ajoute une voiture (201, ou 400 si invalide, 409 si l'immatriculation existe) |
+| `PATCH` | `/api/cars/{id}` | Change la disponibilité : `{"available": false}` |
+
+Santé (utilisée par les probes Kubernetes) : `/actuator/health/readiness` et `/actuator/health/liveness`.
+
+Exemple de création :
+
+```bash
+curl -X POST localhost:8080/api/cars -H 'Content-Type: application/json' \
+  -d '{"brand":"Fiat","model":"500","licensePlate":"EE-345-EE","pricePerDay":35}'
+```
+
+## Lancer en local, sans Docker
+
+```bash
+cd services/cars
+./mvnw spring-boot:run
+curl localhost:8080/api/cars
+```
+
+Tests : `./mvnw test`.
+
+## Image Docker
+
+Dockerfile en deux étapes (compilation avec le JDK, exécution avec le seul JRE, utilisateur non root).
+
+```bash
+cd services/cars
+docker build -t cars:1.0.0 .
+docker run -p 4000:8080 cars:1.0.0
+curl localhost:4000/api/cars
+```
+
+Publication sur Docker Hub (images amd64 et arm64, pour tourner aussi sur un cluster cloud) :
+
+```bash
+docker login
+docker buildx build --platform linux/amd64,linux/arm64 -t tt94/cars:1.0.0 --push services/cars
+```
+
+Image publique : `https://hub.docker.com/r/tt94/cars`
+
+## Déploiement dans Minikube
+
+Depuis un cluster vide :
+
+```bash
+minikube start
+kubectl apply -f k8s/
+kubectl get pods            # attendre 2 pods cars en Running
+minikube service cars --url # ouvre l'URL du service
+```
+
+Puis `curl <url>/api/cars`.
+
+Manipulations de démo :
+
+```bash
+kubectl scale deployment/cars --replicas=3
+kubectl set image deployment/cars cars=tt94/cars:1.0.1
+kubectl rollout status deployment/cars
+kubectl rollout undo deployment/cars
+```
+
+## Structure
+
+```
+.
+├── README.md
+├── Consignes.pdf
+├── services/
+│   └── cars/          microservice Spring Boot + Dockerfile
+└── k8s/
+    ├── cars-deployment.yaml
+    └── cars-service.yaml
+```
