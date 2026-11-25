@@ -5,7 +5,7 @@ Sujet : une application de location de voitures avec réservations, découpée e
 
 | Palier | Contenu | État |
 |---|---|---|
-| 10/20 | Service `cars` (catalogue), image Docker, Docker Hub, Deployment + Service Kubernetes | en cours |
+| 10/20 | Service `cars` (catalogue), image Docker, Docker Hub, Deployment + Service Kubernetes | fait |
 | 12/20 | Gateway (Ingress ou Istio) | à faire |
 | 14/20 | Service `reservations`, qui appelle `cars` | à faire |
 | 16/20 | Base de données | à faire |
@@ -55,7 +55,8 @@ Publication sur Docker Hub (images amd64 et arm64, pour tourner aussi sur un clu
 
 ```bash
 docker login
-docker buildx build --platform linux/amd64,linux/arm64 -t tt94/cars:1.0.0 --push services/cars
+docker buildx create --name multiarch --driver docker-container   # une seule fois
+docker buildx build --platform linux/amd64,linux/arm64 --builder multiarch -t tt94/cars:1.0.0 --push services/cars
 ```
 
 Image publique : `https://hub.docker.com/r/tt94/cars`
@@ -71,7 +72,9 @@ kubectl get pods            # attendre 2 pods cars en Running
 minikube service cars --url # ouvre l'URL du service
 ```
 
-Puis `curl <url>/api/cars`.
+Puis `curl <url>/api/cars`. Sur macOS avec le pilote Docker, `minikube service` ouvre un tunnel : laisser ce terminal ouvert pendant les tests.
+
+À savoir : avec 2 réplicas et des données en mémoire, chaque pod a sa propre liste. Une voiture ajoutée via un pod n'apparaît pas forcément à la requête suivante. La base de données du palier 16 corrigera ce point.
 
 Manipulations de démo :
 

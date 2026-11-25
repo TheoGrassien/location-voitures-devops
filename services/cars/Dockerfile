@@ -1,5 +1,7 @@
 # --- Étape 1 : compilation du .jar avec le Maven wrapper du projet ---
-FROM eclipse-temurin:21-jdk AS build
+# Le .jar ne dépend pas de l'architecture : on compile toujours sur la plateforme
+# de la machine (BUILDPLATFORM), sans émulation, même pour une image amd64.
+FROM --platform=$BUILDPLATFORM eclipse-temurin:21-jdk AS build
 WORKDIR /workspace
 
 # Les dépendances d'abord, pour profiter du cache Docker tant que le pom ne change pas
