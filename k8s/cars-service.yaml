@@ -1,3 +1,5 @@
+# Service interne (ClusterIP) : depuis le palier 12, l'accès externe passe
+# uniquement par la gateway Istio (voir gateway.yaml).
 apiVersion: v1
 kind: Service
 metadata:
@@ -5,9 +7,11 @@ metadata:
   labels:
     app: cars
 spec:
-  type: NodePort
+  type: ClusterIP
   selector:
     app: cars
   ports:
-    - port: 8080
+    # Le nom "http" indique le protocole au proxy Istio
+    - name: http
+      port: 8080
       targetPort: 8080
