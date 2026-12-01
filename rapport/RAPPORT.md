@@ -21,7 +21,7 @@ L'objectif du projet est surtout d'intégrer les technologies du cours : microse
 |---|---|---|
 | 10/20 | Service `cars`, image Docker publiée sur Docker Hub, Deployment et Service Kubernetes | fait |
 | 12/20 | Gateway Istio : point d'entrée unique du cluster | fait, testé sur Minikube |
-| 14/20 | Service `reservations` qui appelle `cars` en REST, à travers le service mesh | code et tests faits, à valider sur Minikube |
+| 14/20 | Service `reservations` qui appelle `cars` en REST, à travers le service mesh | fait, testé sur Minikube |
 | 15/20 | Troisième service relié par des événements | à venir |
 | 16/20 | Base de données | à venir |
 | 18/20 | Sécurité du cluster (RBAC, mTLS…) | à venir |
@@ -181,13 +181,25 @@ L'annulation fait l'inverse : `PATCH {"available": true}` sur `cars`, puis statu
 
 ### 6.4 Résultat
 
-> 📷 *Capture à ajouter : `kubectl get pods` avec `cars` et `reservations` en `2/2 Running`.*
+L'image `tt94/reservations` publiée sur Docker Hub :
 
-> 📷 *Capture à ajouter : une réservation via la gateway (`POST /api/reservations` → 201 avec le prix total), puis `GET /api/cars/1` qui montre `"available": false`.*
+![Image tt94/reservations sur Docker Hub](images/p14-docker-hub.png)
 
-> 📷 *Capture à ajouter : une deuxième réservation de la même voiture → 409 « déjà louée ».*
+Les deux services en `2/2 Running`, chacun avec son proxy Envoy :
 
-> 📷 *Capture à ajouter : `kubectl scale deployment/cars --replicas=0`, puis `POST /api/reservations` → 503 « Le service cars ne répond pas ».*
+![Pods cars et reservations](images/p14-pods.png)
+
+Une réservation via la gateway : 3 jours × 39,90 € = 119,70 €. Juste après, `cars` indique que la Clio n'est plus disponible : `reservations` l'a bien marquée louée par un appel REST.
+
+![Réservation et effet sur cars](images/p14-reservation.png)
+
+Une deuxième réservation de la même voiture est refusée (409). L'en-tête `content-type: application/problem+json` montre le format Problem Details, et `server: istio-envoy` montre que la réponse est passée par la gateway :
+
+![Voiture déjà louée](images/p14-deja-louee.png)
+
+Le service `cars` est arrêté (`replicas=0`). La réservation échoue proprement en 503, en moins de 300 ms, sans rester bloquée ni rien enregistrer :
+
+![cars en panne](images/p14-cars-en-panne.png)
 
 ## 7. Tester le projet
 
