@@ -14,7 +14,7 @@ Remise le 7 février sur Moodle : code sur GitHub et mini rapport (explications,
 | 16/20 | Base de données (MySQL ou PostgreSQL), et/ou accès à un système de fichiers | à faire |
 | 18/20 | Sécurité du cluster : RBAC Kubernetes, mTLS via le service mesh, sécurité du registre d'images | à faire |
 | 20/20 | Déploiement dans un cloud et/ou cluster sécurisé | à faire |
-| Rendu | Mini rapport avec captures d'écran ([`rapport/RAPPORT.md`](rapport/RAPPORT.md)) | en cours, complété à chaque palier |
+| Rendu | Mini rapport avec captures d'écran, rédigé à part et déposé en PDF sur Moodle | en cours, complété à chaque palier |
 
 ## Architecture
 
@@ -291,7 +291,6 @@ kubectl rollout undo deployment/cars
 ```
 .
 ├── README.md
-├── rapport/                rapport de rendu (RAPPORT.md) et captures d'écran
 ├── services/
 │   ├── cars/               microservice catalogue (Spring Boot + Dockerfile)
 │   ├── reservations/       microservice réservations : client REST de cars, publie les événements
