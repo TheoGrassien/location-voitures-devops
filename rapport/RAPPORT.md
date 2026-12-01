@@ -337,7 +337,9 @@ L'événement n'est pas perdu : il attend dans la queue durable (1 message *Read
 
 ![Queue vidée au retour du consommateur](images/p15-queue-videe.png)
 
-> 📷 *Capture à ajouter : `curl localhost:8080/api/notifications` après le redémarrage, avec la confirmation envoyée à Bob Durand.*
+La confirmation envoyée à Bob Durand. Elle porte le même `eventId` que l'événement publié pendant l'arrêt du consommateur : la réservation faite alors que `notifications` était arrêté a bien été notifiée à son retour, sans aucune perte :
+
+![Notification traitée au redémarrage](images/p15-notification-apres-redemarrage.png)
 
 Un message invalide (`{ceci n'est pas du JSON`) est publié à la main dans `location.events` avec la clé `reservation.created`, depuis l'interface RabbitMQ. `notifications` ne peut pas le lire et le rejette. RabbitMQ le reroute alors vers la dead-letter queue, au lieu de le perdre ou de le rejouer sans fin. L'en-tête `x-death` garde la trace de l'incident : queue d'origine, clé de routage et raison (`rejected`). Le message reste disponible pour analyse :
 
