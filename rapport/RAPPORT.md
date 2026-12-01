@@ -22,7 +22,7 @@ L'objectif du projet est surtout d'intégrer les technologies du cours : microse
 | 10/20 | Service `cars`, image Docker publiée sur Docker Hub, Deployment et Service Kubernetes | fait |
 | 12/20 | Gateway Istio : point d'entrée unique du cluster | fait, testé sur Minikube |
 | 14/20 | Service `reservations` qui appelle `cars` en REST, à travers le service mesh | fait, testé sur Minikube |
-| 15/20 | Troisième service relié par des événements | à venir |
+| 15/20 | Service `notifications` relié par des événements RabbitMQ | fait, testé sur Minikube |
 | 16/20 | Base de données | à venir |
 | 18/20 | Sécurité du cluster (RBAC, mTLS…) | à venir |
 | 20/20 | Déploiement dans un cloud | à venir |
@@ -31,19 +31,26 @@ L'objectif du projet est surtout d'intégrer les technologies du cours : microse
 
 ```
                     cluster Minikube
-                   ┌─────────────────────────────────────────────────────────────┐
- client  ──HTTP──▶ │ istio-ingressgateway ──/api/cars──────────▶ cars             │
- (curl)            │ (namespace istio-system)                     ▲               │
-                   │          │                                   │ REST          │
-                   │          └──/api/reservations──▶ reservations┘ (GET, PATCH)  │
-                   │                                                             │
-                   │   chaque pod : application Spring Boot + proxy Envoy (2/2)  │
-                   └─────────────────────────────────────────────────────────────┘
+                   ┌──────────────────────────────────────────────────────────────────┐
+ client  ──HTTP──▶ │ istio-ingressgateway ──/api/cars──────────▶ cars                 │
+ (curl)            │ (namespace istio-system)                     ▲                   │
+                   │      │                                       │ REST (GET, PATCH) │
+                   │      ├──/api/reservations──▶ reservations ───┘                   │
+                   │      │                            │ événements (AMQP)            │
+                   │      │                            ▼                              │
+                   │      │                        RabbitMQ  exchange location.events │
+                   │      │                            │                              │
+                   │      └──/api/notifications─▶ notifications                       │
+                   │                                                                  │
+                   │  chaque pod : application + proxy Envoy (2/2)                    │
+                   └──────────────────────────────────────────────────────────────────┘
 ```
 
 - Le client n'atteint jamais directement les services : ils sont en `ClusterIP`, seule la gateway Istio est exposée.
 - Chaque pod contient deux conteneurs : l'application et le proxy Envoy injecté par Istio (d'où le `2/2` dans `kubectl get pods`).
-- L'appel de `reservations` vers `cars` passe d'un proxy Envoy à l'autre : Istio y applique des délais et des nouvelles tentatives.
+- Deux styles de communication entre services :
+  - **synchrone, en REST**, quand la réponse est nécessaire tout de suite : `reservations` doit savoir si la voiture est libre ;
+  - **asynchrone, par événements**, quand il suffit d'annoncer ce qui s'est passé : `notifications` réagit à son rythme, et une panne de sa part ne bloque pas les réservations.
 
 ## 4. Palier 10 — un premier service conteneurisé et déployé
 
@@ -201,7 +208,144 @@ Le service `cars` est arrêté (`replicas=0`). La réservation échoue propremen
 
 ![cars en panne](images/p14-cars-en-panne.png)
 
-## 7. Tester le projet
+## 7. Palier 15 — un troisième service relié par des événements
+
+### 7.1 Choix du broker : RabbitMQ
+
+Le sujet proposait trois options :
+- une liste Redis, simple mais limitée ;
+- RabbitMQ, relativement simple et peu limité ;
+- Kafka, plus complexe.
+
+Le support de cours *Event-Driven Architecture* fait de RabbitMQ le broker principal ; les listes Redis n'y servent que de point de comparaison minimal. RabbitMQ a donc été retenu. Il apporte ce qu'une liste Redis n'a pas :
+- le routage par exchange ;
+- une queue par consommateur ;
+- les acquittements et la dead-letter queue.
+
+### 7.2 Les événements qui circulent
+
+| Événement | Producteur | Publié quand | Consommateur | Effet |
+|---|---|---|---|---|
+| `reservation.created` | `reservations` | une réservation est confirmée | `notifications` | message de confirmation au client |
+| `reservation.cancelled` | `reservations` | une réservation est annulée | `notifications` | message d'annulation au client |
+
+Chaque événement suit un **contrat versionné**, en JSON :
+- une enveloppe commune : `eventId` (identifiant unique), `eventType`, `eventVersion` (1), `occurredAt` ;
+- `data` : la photo de la réservation au moment du changement.
+
+```json
+{
+  "eventId": "6be9c9e8-6a38-4e2d-8130-9cf157c549eb",
+  "eventType": "reservation.created",
+  "eventVersion": 1,
+  "occurredAt": "2026-12-01T12:53:41.180Z",
+  "data": {
+    "reservationId": 2, "carId": 2, "carLabel": "Peugeot 308 (BB-456-BB)",
+    "customerName": "Bob Durand", "startDate": "2027-02-01", "endDate": "2027-02-03",
+    "days": 2, "totalPrice": 99.80, "status": "CONFIRMED"
+  }
+}
+```
+
+Le producteur et le consommateur ont chacun leur copie de ce format : ils ne partagent pas de code. La version permet de faire évoluer le contrat sans casser un consommateur resté sur l'ancienne.
+
+### 7.3 Topologie RabbitMQ
+
+```
+reservations ──publie──▶ location.events (topic)
+                              │ clé de routage reservation.*
+                              ▼
+                  notifications.reservation-events ──▶ notifications
+                              │ échec définitif
+                              ▼
+          location.events.dlx (direct) ──▶ notifications.reservation-events.dlq
+```
+
+- `reservations` ne déclare que l'exchange où il publie. `notifications` déclare sa propre queue et la lie à l'exchange. Un futur consommateur, par exemple des statistiques, ajoutera sa queue sans modifier `reservations`.
+- La clé de routage est le type de l'événement. `notifications` s'abonne à `reservation.*`.
+
+### 7.4 Garanties de livraison
+
+| Mécanisme | Où | Ce qu'il garantit |
+|---|---|---|
+| Exchange et queues durables, messages persistants | RabbitMQ | les messages survivent à un redémarrage du broker (volume persistant dans Kubernetes) |
+| Confirmation de publication (*publisher confirm*) | `reservations` | la publication n'est considérée comme faite qu'une fois le message pris en charge par RabbitMQ |
+| Messages non routés signalés (`mandatory`) | `reservations` | un événement qu'aucune queue ne reçoit est journalisé, pas perdu en silence |
+| Une queue durable par consommateur | `notifications` | consommateur arrêté : les événements l'attendent, rien n'est perdu |
+| Acquittement après traitement, prefetch de 10 | `notifications` | un message n'est retiré de la queue qu'une fois traité ; au plus 10 en cours |
+| 3 nouvelles tentatives (1 s, 2 s, 4 s) puis dead-letter queue | `notifications` | une erreur passagère est rattrapée ; un message impossible à traiter est mis de côté pour analyse au lieu d'être rejoué sans fin |
+| Rejet immédiat (`AmqpRejectAndDontRequeueException`) | `notifications` | un message illisible ou d'une version inconnue part directement en dead-letter queue : le rejouer ne servirait à rien |
+| Consommateur idempotent | `notifications` | RabbitMQ livre « au moins une fois » ; un doublon est reconnu à son `eventId` et ignoré |
+
+**Limite connue : la double écriture.** `reservations` enregistre la réservation, puis publie l'événement. Si RabbitMQ est en panne entre les deux, la réservation est faite mais l'événement est perdu. L'erreur est journalisée, et le client reçoit quand même sa réservation, ce qui est le bon choix métier. Le pattern *outbox* corrigera ce point avec la base de données (palier 16) : l'événement sera enregistré dans la même transaction que la réservation, puis publié ensuite.
+
+### 7.5 Le service `notifications`
+
+- **Consommation** : un `@RabbitListener` reçoit les événements et `NotificationService` les transforme en message pour le client, par exemple : « Bonjour Bob Durand, votre réservation n°2 est confirmée : Peugeot 308 (BB-456-BB) du 01/02/2027 au 03/02/2027 (2 jours), 99,80 €. »
+- **Envoi simulé** : le message est journalisé et consultable via `GET /api/notifications`, exposé par la gateway.
+
+### 7.6 Tests
+
+- `reservations` (15 tests) :
+  - l'API publie `reservation.created` et `reservation.cancelled` aux bons moments, et ne publie rien en cas d'échec ;
+  - le contenu publié est vérifié ;
+  - une panne de RabbitMQ ne fait pas échouer la réservation.
+- `notifications` (9 tests) :
+  - le texte des messages ;
+  - un doublon est ignoré ;
+  - un type ou une version inconnus sont rejetés.
+  - Trois tests d'intégration tournent contre un vrai RabbitMQ et sont ignorés si aucun broker n'est disponible :
+    - un événement envoyé deux fois ne produit qu'une notification ;
+    - un message illisible arrive en dead-letter queue ;
+    - une version inconnue y arrive aussi.
+- **Essai de bout en bout** hors Kubernetes, avec les trois services et un vrai RabbitMQ :
+  - réservation puis annulation : les deux notifications arrivent ;
+  - `notifications` arrêté : l'événement reste dans la queue (1 message), puis il est traité au redémarrage ;
+  - RabbitMQ arrêté : la réservation réussit et l'événement perdu est journalisé.
+
+### 7.7 Kubernetes
+
+- `k8s/rabbitmq.yaml` : RabbitMQ 4.1 avec son interface d'administration. C'est un **StatefulSet** avec un **volume persistant** de 1 Gi : le nom du nœud RabbitMQ reste stable et les queues durables survivent au redémarrage du pod. Les ports internes d'Erlang (4369, 25672) sont exclus du proxy Envoy.
+- **Identifiants dans un Secret Kubernetes** (`rabbitmq-credentials`), créé à la main avec un mot de passe aléatoire : aucun mot de passe n'est versionné dans Git. Les trois pods concernés (`rabbitmq`, `reservations`, `notifications`) les lisent depuis ce Secret.
+- `k8s/notifications-*.yaml` : Deployment et Service, avec 1 réplica tant que les notifications sont en mémoire.
+- La gateway expose `/api/notifications`. Les messages AMQP passent d'un proxy Envoy à l'autre sans passer par la gateway.
+- `reservations` passe en version **1.1.0**. Changer de tag force Kubernetes à télécharger la nouvelle image au lieu de réutiliser l'ancienne, déjà présente dans Minikube.
+
+### 7.8 Résultat
+
+Les quatre pods en `2/2 Running`, RabbitMQ compris, chacun avec son proxy Envoy :
+
+![Pods du palier 15](images/p15-pods.png)
+
+Une réservation puis son annulation via la gateway. `notifications` n'a reçu aucun appel direct : il a appris les deux changements par les événements `reservation.created` et `reservation.cancelled`, et a produit un message pour chacun :
+
+![Réservation, annulation et notifications](images/p15-reservation-notifications.png)
+
+L'exchange `location.events` dans l'interface RabbitMQ : type `topic`, durable. Il est lié à la queue `notifications.reservation-events` par la clé `reservation.*`, déclarée au démarrage de `notifications` :
+
+![Liaison de l'exchange vers la queue](images/p15-liaison-exchange.png)
+
+`notifications` est arrêté (`kubectl scale deployment/notifications --replicas=0`), et une réservation est faite. Elle réussit normalement : `reservations` ne dépend pas de `notifications`.
+
+![Réservation avec le consommateur arrêté](images/p15-reservation-consommateur-arrete.png)
+
+L'événement n'est pas perdu : il attend dans la queue durable (1 message *Ready*). La queue porte les marques `D` (durable), `DLX` et `DLK` (dead-letter exchange et clé), et sa dead-letter queue `.dlq` est vide :
+
+![Message en attente dans la queue](images/p15-queue-en-attente.png)
+
+`notifications` est redémarré (`replicas=1`). Il consomme le message en attente et la queue revient à 0 :
+
+![Queue vidée au retour du consommateur](images/p15-queue-videe.png)
+
+La confirmation envoyée à Bob Durand : la réservation faite pendant l'arrêt de `notifications` a bien été notifiée à son retour, sans aucune perte. C'est la seule notification affichée, car celles d'avant étaient gardées en mémoire dans l'ancien pod :
+
+![Notification traitée au redémarrage](images/p15-notification-apres-redemarrage.png)
+
+Un message invalide (`{ceci n'est pas du JSON`) est publié à la main dans `location.events` avec la clé `reservation.created`, depuis l'interface RabbitMQ. `notifications` ne peut pas le lire et le rejette. RabbitMQ le reroute alors vers la dead-letter queue, au lieu de le perdre ou de le rejouer sans fin. L'en-tête `x-death` garde la trace de l'incident : queue d'origine, clé de routage et raison (`rejected`). Le message reste disponible pour analyse :
+
+![Message rejeté dans la dead-letter queue](images/p15-dead-letter.png)
+
+## 8. Tester le projet
 
 Prérequis :
 
@@ -213,9 +357,10 @@ Prérequis :
 ```bash
 minikube start --cpus=4 --memory=4608
 istioctl install --set profile=demo -y
+kubectl create secret generic rabbitmq-credentials --from-literal=username=location --from-literal=password="$(openssl rand -hex 16)"
 kubectl label namespace default istio-injection=enabled
 kubectl apply -f k8s/
-kubectl get pods        # attendre cars et reservations en READY 2/2
+kubectl get pods        # attendre tous les pods en READY 2/2 (RabbitMQ : environ une minute)
 kubectl -n istio-system port-forward svc/istio-ingressgateway 8080:80
 ```
 
@@ -231,12 +376,13 @@ curl -X POST localhost:8080/api/reservations -H 'Content-Type: application/json'
 curl localhost:8080/api/reservations
 curl localhost:8080/api/cars/2                        # "available": false
 curl -X POST localhost:8080/api/reservations/1/cancel # la voiture 2 redevient disponible
+curl localhost:8080/api/notifications                 # confirmation puis annulation, reçues par événements
 curl -i localhost:8080/actuator/health                # 404 : non exposé
 ```
 
 Les dates de réservation doivent être dans le futur.
 
-## 8. Difficultés rencontrées
+## 9. Difficultés rencontrées
 
 - **Construction de l'image amd64 sur Mac arm64.** Maven échouait sous émulation. Correction : l'étape de compilation tourne sur l'architecture de la machine (`FROM --platform=$BUILDPLATFORM`), puisque le `.jar` ne dépend pas de l'architecture.
 - **Mémoire limitée (Mac 8 Go).** Docker Desktop ne laissait que 3,9 Go à Minikube, trop peu pour Istio et deux pods Java. Correction : 5 Go pour Docker Desktop et 4,5 Go pour Minikube.
@@ -244,8 +390,10 @@ Les dates de réservation doivent être dans le futur.
 - **« no healthy upstream » juste après le déploiement.** La gateway répondait avant que les pods Spring Boot soient prêts. Il suffit d'attendre `READY 2/2` : la readiness probe empêche Kubernetes d'envoyer du trafic trop tôt.
 - **Données en mémoire et plusieurs réplicas.** Avec 2 pods `cars`, une voiture pouvait être lue libre sur un pod et marquée louée sur l'autre. Solution : 1 réplica par service jusqu'à la base de données du palier 16.
 - **Nouvelles tentatives et requêtes non idempotentes.** Rejouer automatiquement un `POST /api/reservations` après une coupure peut créer un doublon. Solution : la gateway ne rejoue que les échecs de connexion, et seuls les appels idempotents vers `cars` sont rejoués largement.
+- **Nom du starter RabbitMQ dans Spring Boot 4.2.** `spring-boot-starter-amqp` y désigne désormais un client générique AMQP 1.0, sans `RabbitTemplate` ni `@RabbitListener`. Le bon starter est `spring-boot-starter-rabbitmq` ; l'erreur a été repérée en inspectant les dépendances avant d'écrire le code.
+- **Double écriture base / broker.** Publier un événement après avoir enregistré la réservation laisse une fenêtre où l'un réussit et l'autre échoue. Ce choix est assumé pour l'instant (réservation conservée, événement perdu mais journalisé), en attendant le pattern outbox du palier 16.
 - **Éjection Istio avec un seul pod.** Avec la détection de pods en erreur, un pod `reservations` qui répond 503 pendant une panne de `cars` aurait été éjecté, et serait resté coupé 30 s après le retour de `cars`. Solution : éjection retirée tant qu'il n'y a qu'un réplica.
 
-## 9. Profil Google Skills Boost
+## 10. Profil Google Skills Boost
 
 > 📷 *Captures à ajouter : le profil Google Skills Boost avec les labs réalisés.*

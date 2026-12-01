@@ -18,7 +18,7 @@ spec:
     spec:
       containers:
         - name: reservations
-          image: tt94/reservations:1.0.0
+          image: tt94/reservations:1.1.0
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8080
@@ -27,6 +27,19 @@ spec:
             # Envoy, qui applique les règles Istio (gateway.yaml)
             - name: CARS_URL
               value: http://cars:8080
+            # RabbitMQ, où sont publiés les événements reservation.created / cancelled
+            - name: SPRING_RABBITMQ_HOST
+              value: rabbitmq
+            - name: SPRING_RABBITMQ_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: rabbitmq-credentials
+                  key: username
+            - name: SPRING_RABBITMQ_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: rabbitmq-credentials
+                  key: password
           resources:
             requests:
               cpu: 100m
