@@ -3,12 +3,18 @@
 Projet du cours d'intégration du cloud, DevOps et conteneurisation (EFREI, S9).
 Sujet : une application de location de voitures avec réservations, découpée en microservices.
 
+Remise le 7 février sur Moodle : code sur GitHub et mini rapport (explications, captures d'écran du fonctionnement, captures du profil Google Skills Boost).
+
 | Palier | Contenu | État |
 |---|---|---|
 | 10/20 | Service `cars` (catalogue), image Docker, Docker Hub, Deployment + Service Kubernetes | fait |
-| 12/20 | Gateway (Ingress ou Istio) | à faire |
-| 14/20 | Service `reservations`, qui appelle `cars` | à faire |
-| 16/20 | Base de données | à faire |
+| 12/20 | Gateway (Ingress ou service mesh Istio) | à faire |
+| 14/20 | Service `reservations`, qui appelle `cars` en REST (ou gRPC, en bonus) | à faire |
+| 15/20 | Troisième service relié par des événements (réservation créée, annulée…) via Redis, RabbitMQ ou Kafka | à faire |
+| 16/20 | Base de données (MySQL ou PostgreSQL), et/ou accès à un système de fichiers | à faire |
+| 18/20 | Sécurité du cluster : RBAC Kubernetes, mTLS via le service mesh, sécurité du registre d'images | à faire |
+| 20/20 | Déploiement dans un cloud et/ou cluster sécurisé | à faire |
+| Rendu | Mini rapport avec captures d'écran | à faire |
 
 ## Le service `cars`
 
@@ -90,7 +96,6 @@ kubectl rollout undo deployment/cars
 ```
 .
 ├── README.md
-├── Consignes.pdf
 ├── services/
 │   └── cars/          microservice Spring Boot + Dockerfile
 └── k8s/
