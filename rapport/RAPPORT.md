@@ -77,7 +77,9 @@ Le conteneur tourne avec un utilisateur non root.
 
 L'image est publiée sur Docker Hub pour deux architectures, **amd64 et arm64** (`docker buildx`) : elle tourne sur un Mac Apple Silicon comme sur un cluster cloud. Image publique : https://hub.docker.com/r/tt94/cars
 
-> 📷 *Capture à ajouter : la page Docker Hub de l'image `tt94/cars` (onglet Tags, avec les deux architectures).*
+L'image publique `tt94/cars` sur Docker Hub, avec le tag `1.0.0` :
+
+![Image tt94/cars sur Docker Hub](images/p10-docker-hub.png)
 
 ### 4.3 Le déploiement Kubernetes
 
@@ -121,7 +123,9 @@ Les trois objets Istio créés dans le cluster :
 
 ![Objets Istio dans le cluster](images/p12-objets-istio.png)
 
-> 📷 *Capture à ajouter : `kubectl get pods` avec les deux pods `cars` en `2/2 Running` (application + proxy Envoy).*
+Les deux pods `cars` en `2/2 Running` : dans chaque pod, l'application et le proxy Envoy injecté par Istio.
+
+![Pods cars avec le proxy Envoy](images/p12-pods.png)
 
 Appel de l'API via la gateway, après `kubectl -n istio-system port-forward svc/istio-ingressgateway 8080:80`. La liste des voitures est renvoyée. `/actuator/health` donne un 404, et l'en-tête `server: istio-envoy` montre que la réponse vient bien de la gateway :
 
