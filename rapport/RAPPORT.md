@@ -21,7 +21,7 @@ L'objectif du projet est surtout d'intégrer les technologies du cours : microse
 |---|---|---|
 | 10/20 | Service `cars`, image Docker publiée sur Docker Hub, Deployment et Service Kubernetes | fait |
 | 12/20 | Gateway Istio : point d'entrée unique du cluster | fait, testé sur Minikube |
-| 14/20 | Service `reservations` qui appelle `cars` en REST | à venir |
+| 14/20 | Service `reservations` qui appelle `cars` en REST, à travers le service mesh | fait, testé sur Minikube |
 | 15/20 | Troisième service relié par des événements | à venir |
 | 16/20 | Base de données | à venir |
 | 18/20 | Sécurité du cluster (RBAC, mTLS…) | à venir |
@@ -31,19 +31,19 @@ L'objectif du projet est surtout d'intégrer les technologies du cours : microse
 
 ```
                     cluster Minikube
-                   ┌──────────────────────────────────────────────────────┐
- client  ──HTTP──▶ │ istio-ingressgateway ──/api/cars──▶ Service cars     │
- (curl)            │ (namespace istio-system)            (ClusterIP)      │
-                   │                                        │             │
-                   │                          ┌─────────────┴──────────┐  │
-                   │                          ▼                        ▼  │
-                   │                  pod cars (2/2)           pod cars (2/2)
-                   │                  Spring Boot + Envoy      Spring Boot + Envoy
-                   └──────────────────────────────────────────────────────┘
+                   ┌─────────────────────────────────────────────────────────────┐
+ client  ──HTTP──▶ │ istio-ingressgateway ──/api/cars──────────▶ cars             │
+ (curl)            │ (namespace istio-system)                     ▲               │
+                   │          │                                   │ REST          │
+                   │          └──/api/reservations──▶ reservations┘ (GET, PATCH)  │
+                   │                                                             │
+                   │   chaque pod : application Spring Boot + proxy Envoy (2/2)  │
+                   └─────────────────────────────────────────────────────────────┘
 ```
 
-- Le client n'atteint jamais directement le service `cars` : le Service est en `ClusterIP`, seule la gateway Istio est exposée.
+- Le client n'atteint jamais directement les services : ils sont en `ClusterIP`, seule la gateway Istio est exposée.
 - Chaque pod contient deux conteneurs : l'application et le proxy Envoy injecté par Istio (d'où le `2/2` dans `kubectl get pods`).
+- L'appel de `reservations` vers `cars` passe d'un proxy Envoy à l'autre : Istio y applique des délais et des nouvelles tentatives.
 
 ## 4. Palier 10 — un premier service conteneurisé et déployé
 
@@ -108,7 +108,7 @@ Un Ingress NGINX aurait suffi pour ce palier. Istio a été choisi parce que le 
 |---|---|
 | `Gateway` `location-gateway` | Le pod `istio-ingressgateway` écoute en HTTP sur le port 80, pour tous les noms d'hôte |
 | `VirtualService` `location` | Aiguille `/api/cars` vers le Service `cars:8080`. Délai maximal de 10 s, jusqu'à 3 nouvelles tentatives en cas d'échec de connexion |
-| `DestinationRule` `cars` | Envoie chaque requête au pod le moins chargé (`LEAST_REQUEST`) et écarte 30 s un pod qui renvoie 3 erreurs 5xx d'affilée |
+| `DestinationRule` `cars` | Envoie chaque requête au pod le moins chargé (`LEAST_REQUEST`) et écarte 30 s un pod qui renvoie 3 erreurs 5xx d'affilée. L'éjection a été retirée au palier 14 (voir 6.3) |
 
 Les chemins non déclarés, dont `/actuator/*`, reçoivent un 404 de la gateway : la santé des pods reste interne au cluster.
 
@@ -131,7 +131,77 @@ Appel de l'API via la gateway, après `kubectl -n istio-system port-forward svc/
 
 ![Appels via la gateway Istio](images/p12-curl-gateway.png)
 
-## 6. Tester le projet
+## 6. Palier 14 — un deuxième service qui appelle le premier en REST
+
+### 6.1 Le service `reservations`
+
+Même socle que `cars` (Java 21, Spring Boot 4.2, Dockerfile identique, données en mémoire). Il gère les réservations et s'appuie sur `cars` pour savoir si une voiture existe, si elle est libre et combien elle coûte.
+
+| Méthode | Chemin | Rôle |
+|---|---|---|
+| `GET` | `/api/reservations` | Liste les réservations |
+| `GET` | `/api/reservations/{id}` | Une réservation, ou 404 |
+| `POST` | `/api/reservations` | Réserve une voiture |
+| `POST` | `/api/reservations/{id}/cancel` | Annule la réservation, qui est conservée avec le statut `CANCELLED` |
+
+Déroulé d'une réservation :
+
+```
+client ─POST /api/reservations─▶ reservations ─GET /api/cars/1───▶ cars   existe ? libre ? prix ?
+                                              ─PATCH /api/cars/1─▶ cars   {"available": false}
+                                 enregistre la réservation (CONFIRMED), prix = prix/jour × jours
+       ◀── 201 Created ─────────
+```
+
+L'annulation fait l'inverse : `PATCH {"available": true}` sur `cars`, puis statut `CANCELLED`.
+
+### 6.2 Choix de codage
+
+- **Client REST isolé** : seule la classe `CarsClient` connaît l'API de `cars`, avec le `RestClient` de Spring. `reservations` garde sa propre copie du format d'une voiture (`Car`) : les deux services ne partagent pas de code et peuvent évoluer séparément.
+- **Adresse de `cars` configurable** : variable `CARS_URL`. Elle vaut `http://cars:8080` dans Kubernetes, où le DNS du cluster résout le nom du Service, et `http://localhost:8080` en local.
+- **Délais courts** : 2 s pour se connecter, 5 s pour une réponse. Si `cars` est en panne, la réservation échoue tout de suite en 503 au lieu de bloquer, et rien n'est enregistré.
+- **Codes HTTP précis** :
+  - 400 : requête invalide (champ manquant, date passée, fin avant le début) ;
+  - 422 : voiture inconnue ;
+  - 409 : voiture déjà louée, ou réservation déjà annulée ;
+  - 503 : `cars` injoignable.
+
+  Les erreurs suivent le format standard *Problem Details* (RFC 9457), avec un message lisible dans le champ `detail`.
+- **Tests** (13 au total) :
+  - tests de l'API, avec `cars` simulé (mock) : réservation, voiture déjà louée ou inconnue, dates invalides, panne de `cars`, annulation ;
+  - tests du client REST face à un faux serveur `cars` (`MockRestServiceServer`), qui vérifient les requêtes envoyées.
+
+### 6.3 Kubernetes et service mesh
+
+- `k8s/reservations-deployment.yaml` et `k8s/reservations-service.yaml` reprennent le modèle de `cars`. La variable `CARS_URL=http://cars:8080` est passée au conteneur.
+- **Gateway** : le `VirtualService` `location` route maintenant aussi `/api/reservations` vers `reservations`. Pour cette route, la gateway ne rejoue une requête que si elle n'a pas atteint l'application (échec de connexion). Rejouer un `POST` déjà traité créerait une réservation en double.
+- **Appels internes** : un second `VirtualService`, `cars-internal`, sans gateway, s'applique aux proxys Envoy des pods. Il fixe un délai de 4 s aux appels vers `cars` et rejoue jusqu'à 3 fois une requête en échec. C'est sans risque : `GET` et `PATCH {"available": false}` donnent le même résultat s'ils sont rejoués.
+- **1 réplica par service** au lieu de 2. Avec des données en mémoire, chaque pod `cars` a sa propre liste : `reservations` pourrait lire une voiture libre sur un pod puis la marquer louée sur l'autre. Retour à 2 réplicas avec la base de données (palier 16).
+- **Éjection des pods en erreur retirée** de la `DestinationRule`. Avec un seul pod, Istio éjecterait l'unique pod et couperait le service pendant 30 s. Elle reviendra au palier 16, avec les 2 réplicas.
+
+### 6.4 Résultat
+
+L'image `tt94/reservations` publiée sur Docker Hub :
+
+![Image tt94/reservations sur Docker Hub](images/p14-docker-hub.png)
+
+Les deux services en `2/2 Running`, chacun avec son proxy Envoy :
+
+![Pods cars et reservations](images/p14-pods.png)
+
+Une réservation via la gateway : 3 jours × 39,90 € = 119,70 €. Juste après, `cars` indique que la Clio n'est plus disponible : `reservations` l'a bien marquée louée par un appel REST.
+
+![Réservation et effet sur cars](images/p14-reservation.png)
+
+Une deuxième réservation de la même voiture est refusée (409). L'en-tête `content-type: application/problem+json` montre le format Problem Details, et `server: istio-envoy` montre que la réponse est passée par la gateway :
+
+![Voiture déjà louée](images/p14-deja-louee.png)
+
+Le service `cars` est arrêté (`replicas=0`). La réservation échoue proprement en 503, en moins de 300 ms, sans rester bloquée ni rien enregistrer :
+
+![cars en panne](images/p14-cars-en-panne.png)
+
+## 7. Tester le projet
 
 Prérequis :
 
@@ -145,7 +215,7 @@ minikube start --cpus=4 --memory=4608
 istioctl install --set profile=demo -y
 kubectl label namespace default istio-injection=enabled
 kubectl apply -f k8s/
-kubectl get pods        # attendre READY 2/2
+kubectl get pods        # attendre cars et reservations en READY 2/2
 kubectl -n istio-system port-forward svc/istio-ingressgateway 8080:80
 ```
 
@@ -156,16 +226,26 @@ curl localhost:8080/api/cars
 curl -X POST localhost:8080/api/cars -H 'Content-Type: application/json' \
   -d '{"brand":"Fiat","model":"500","licensePlate":"EE-345-EE","pricePerDay":35}'
 curl -X PATCH localhost:8080/api/cars/1 -H 'Content-Type: application/json' -d '{"available":false}'
-curl -i localhost:8080/actuator/health     # 404 : non exposé
+curl -X POST localhost:8080/api/reservations -H 'Content-Type: application/json' \
+  -d '{"carId":2,"customerName":"Alice Martin","startDate":"2027-01-10","endDate":"2027-01-13"}'
+curl localhost:8080/api/reservations
+curl localhost:8080/api/cars/2                        # "available": false
+curl -X POST localhost:8080/api/reservations/1/cancel # la voiture 2 redevient disponible
+curl -i localhost:8080/actuator/health                # 404 : non exposé
 ```
 
-## 7. Difficultés rencontrées
+Les dates de réservation doivent être dans le futur.
+
+## 8. Difficultés rencontrées
 
 - **Construction de l'image amd64 sur Mac arm64.** Maven échouait sous émulation. Correction : l'étape de compilation tourne sur l'architecture de la machine (`FROM --platform=$BUILDPLATFORM`), puisque le `.jar` ne dépend pas de l'architecture.
 - **Mémoire limitée (Mac 8 Go).** Docker Desktop ne laissait que 3,9 Go à Minikube, trop peu pour Istio et deux pods Java. Correction : 5 Go pour Docker Desktop et 4,5 Go pour Minikube.
 - **`istioctl` bloqué par macOS.** Gatekeeper bloque le binaire téléchargé depuis le navigateur, qui n'est pas notarisé par Apple. Solution : installer via Homebrew, ou vérifier l'empreinte SHA-256 de l'archive puis retirer l'attribut de quarantaine (`xattr -d com.apple.quarantine`).
 - **« no healthy upstream » juste après le déploiement.** La gateway répondait avant que les pods Spring Boot soient prêts. Il suffit d'attendre `READY 2/2` : la readiness probe empêche Kubernetes d'envoyer du trafic trop tôt.
+- **Données en mémoire et plusieurs réplicas.** Avec 2 pods `cars`, une voiture pouvait être lue libre sur un pod et marquée louée sur l'autre. Solution : 1 réplica par service jusqu'à la base de données du palier 16.
+- **Nouvelles tentatives et requêtes non idempotentes.** Rejouer automatiquement un `POST /api/reservations` après une coupure peut créer un doublon. Solution : la gateway ne rejoue que les échecs de connexion, et seuls les appels idempotents vers `cars` sont rejoués largement.
+- **Éjection Istio avec un seul pod.** Avec la détection de pods en erreur, un pod `reservations` qui répond 503 pendant une panne de `cars` aurait été éjecté, et serait resté coupé 30 s après le retour de `cars`. Solution : éjection retirée tant qu'il n'y a qu'un réplica.
 
-## 8. Profil Google Skills Boost
+## 9. Profil Google Skills Boost
 
 > 📷 *Captures à ajouter : le profil Google Skills Boost avec les labs réalisés.*

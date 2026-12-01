@@ -5,7 +5,10 @@ metadata:
   labels:
     app: cars
 spec:
-  replicas: 2
+  # 1 seul réplica tant que les données sont en mémoire : avec 2 pods, chacun a sa
+  # propre liste, et reservations pourrait lire une voiture sur un pod puis la
+  # marquer louée sur l'autre. Retour à 2 réplicas avec la base de données (palier 16).
+  replicas: 1
   selector:
     matchLabels:
       app: cars
