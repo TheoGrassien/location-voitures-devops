@@ -8,13 +8,13 @@ Remise le 7 février sur Moodle : code sur GitHub et mini rapport (explications,
 | Palier | Contenu | État |
 |---|---|---|
 | 10/20 | Service `cars` (catalogue), image Docker, Docker Hub, Deployment + Service Kubernetes | fait |
-| 12/20 | Gateway Istio : point d'entrée unique, routage `/api/cars` vers `cars` | manifestes prêts, à valider sur Minikube |
+| 12/20 | Gateway Istio : point d'entrée unique, routage `/api/cars` vers `cars` | fait, testé sur Minikube |
 | 14/20 | Service `reservations`, qui appelle `cars` en REST (ou gRPC, en bonus) | à faire |
 | 15/20 | Troisième service relié par des événements (réservation créée, annulée…) via Redis, RabbitMQ ou Kafka | à faire |
 | 16/20 | Base de données (MySQL ou PostgreSQL), et/ou accès à un système de fichiers | à faire |
 | 18/20 | Sécurité du cluster : RBAC Kubernetes, mTLS via le service mesh, sécurité du registre d'images | à faire |
 | 20/20 | Déploiement dans un cloud et/ou cluster sécurisé | à faire |
-| Rendu | Mini rapport avec captures d'écran | à faire |
+| Rendu | Mini rapport avec captures d'écran ([`rapport/RAPPORT.md`](rapport/RAPPORT.md)) | en cours, complété à chaque palier |
 
 ## Le service `cars`
 
@@ -88,8 +88,10 @@ Les autres chemins, dont `/actuator/*`, renvoient 404 à la gateway : la santé 
 
 Télécharger `istioctl` (version 1.22 ou plus récente, pour l'API `networking.istio.io/v1`) : https://istio.io/latest/docs/setup/getting-started/#download
 
+Docker Desktop doit disposer d'au moins 5 Go de mémoire (Settings → Resources), sinon `minikube start` refuse la valeur demandée. Sur macOS, `brew install istioctl` évite le blocage Gatekeeper du binaire téléchargé.
+
 ```bash
-minikube start --cpus=4 --memory=6144
+minikube start --cpus=4 --memory=4608
 istioctl install --set profile=demo -y
 kubectl -n istio-system get pods   # istiod et istio-ingressgateway en Running
 ```
@@ -144,6 +146,7 @@ kubectl rollout undo deployment/cars
 ```
 .
 ├── README.md
+├── rapport/           rapport de rendu (RAPPORT.md) et captures d'écran
 ├── services/
 │   └── cars/          microservice Spring Boot + Dockerfile
 └── k8s/
