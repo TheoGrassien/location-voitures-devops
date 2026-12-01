@@ -337,7 +337,7 @@ L'événement n'est pas perdu : il attend dans la queue durable (1 message *Read
 
 ![Queue vidée au retour du consommateur](images/p15-queue-videe.png)
 
-La confirmation envoyée à Bob Durand. Elle porte le même `eventId` que l'événement publié pendant l'arrêt du consommateur : la réservation faite alors que `notifications` était arrêté a bien été notifiée à son retour, sans aucune perte :
+La confirmation envoyée à Bob Durand : la réservation faite pendant l'arrêt de `notifications` a bien été notifiée à son retour, sans aucune perte. C'est la seule notification affichée, car celles d'avant étaient gardées en mémoire dans l'ancien pod :
 
 ![Notification traitée au redémarrage](images/p15-notification-apres-redemarrage.png)
 
