@@ -13,6 +13,8 @@ spec:
     metadata:
       labels:
         app: cars
+        # Labels app/version utilisés par Istio (métriques, Kiali, routage par version)
+        version: v1
     spec:
       containers:
         - name: cars

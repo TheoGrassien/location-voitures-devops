@@ -1,0 +1,64 @@
+# Point d'entrée unique du cluster : la gateway Istio (palier 12).
+# Le pod istio-ingressgateway (installé avec Istio, namespace istio-system)
+# reçoit le trafic HTTP externe ; le VirtualService l'aiguille vers les services
+# selon le chemin. Les services ne sont plus exposés directement (ClusterIP).
+apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata:
+  name: location-gateway
+spec:
+  selector:
+    istio: ingressgateway
+  servers:
+    - port:
+        number: 80
+        name: http
+        protocol: HTTP
+      hosts:
+        - "*"
+---
+# Règles de routage. Chaque nouveau service (reservations au palier 14…)
+# ajoutera ici son propre bloc match/route.
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: location
+spec:
+  hosts:
+    - "*"
+  gateways:
+    - location-gateway
+  http:
+    - name: cars
+      match:
+        - uri:
+            prefix: /api/cars
+      route:
+        - destination:
+            host: cars
+            port:
+              number: 8080
+      timeout: 10s
+      retries:
+        attempts: 3
+        perTryTimeout: 3s
+        retryOn: connect-failure,refused-stream,503
+# Tout autre chemin (dont /actuator) reçoit un 404 de la gateway :
+# les endpoints de santé restent internes au cluster.
+---
+# Politique de trafic vers les pods cars : répartition vers le pod le moins
+# chargé et éjection temporaire d'un pod qui renvoie des erreurs 5xx en série.
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: cars
+spec:
+  host: cars
+  trafficPolicy:
+    loadBalancer:
+      simple: LEAST_REQUEST
+    outlierDetection:
+      consecutive5xxErrors: 3
+      interval: 30s
+      baseEjectionTime: 30s
+      maxEjectionPercent: 50

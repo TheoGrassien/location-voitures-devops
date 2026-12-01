@@ -8,7 +8,7 @@ Remise le 7 février sur Moodle : code sur GitHub et mini rapport (explications,
 | Palier | Contenu | État |
 |---|---|---|
 | 10/20 | Service `cars` (catalogue), image Docker, Docker Hub, Deployment + Service Kubernetes | fait |
-| 12/20 | Gateway (Ingress ou service mesh Istio) | à faire |
+| 12/20 | Gateway Istio : point d'entrée unique, routage `/api/cars` vers `cars` | manifestes prêts, à valider sur Minikube |
 | 14/20 | Service `reservations`, qui appelle `cars` en REST (ou gRPC, en bonus) | à faire |
 | 15/20 | Troisième service relié par des événements (réservation créée, annulée…) via Redis, RabbitMQ ou Kafka | à faire |
 | 16/20 | Base de données (MySQL ou PostgreSQL), et/ou accès à un système de fichiers | à faire |
@@ -67,18 +67,66 @@ docker buildx build --platform linux/amd64,linux/arm64 --builder multiarch -t tt
 
 Image publique : `https://hub.docker.com/r/tt94/cars`
 
-## Déploiement dans Minikube
+## Déploiement dans Minikube, derrière la gateway Istio
 
-Depuis un cluster vide :
+Depuis le palier 12, le service `cars` n'est plus exposé directement (Service `ClusterIP`). Tout le trafic externe entre par la gateway Istio, qui route selon le chemin :
 
-```bash
-minikube start
-kubectl apply -f k8s/
-kubectl get pods            # attendre 2 pods cars en Running
-minikube service cars --url # ouvre l'URL du service
+```
+client ──HTTP──▶ istio-ingressgateway ──/api/cars──▶ Service cars ──▶ pods cars (+ proxy Envoy)
+                 (namespace istio-system)
 ```
 
-Puis `curl <url>/api/cars`. Sur macOS avec le pilote Docker, `minikube service` ouvre un tunnel : laisser ce terminal ouvert pendant les tests.
+| Fichier | Rôle |
+|---|---|
+| `k8s/gateway.yaml` | `Gateway` (écoute HTTP sur le port 80 de l'ingress gateway), `VirtualService` (`/api/cars` → `cars:8080`, timeout 10 s, 3 tentatives sur échec de connexion), `DestinationRule` (répartition `LEAST_REQUEST`, éjection d'un pod après 3 erreurs 5xx) |
+| `k8s/cars-service.yaml` | Service interne, port nommé `http` pour qu'Istio reconnaisse le protocole |
+| `k8s/cars-deployment.yaml` | Pods étiquetés `app: cars` et `version: v1` (labels attendus par Istio) |
+
+Les autres chemins, dont `/actuator/*`, renvoient 404 à la gateway : la santé des pods reste interne au cluster.
+
+### 1. Installer Istio (une seule fois)
+
+Télécharger `istioctl` (version 1.22 ou plus récente, pour l'API `networking.istio.io/v1`) : https://istio.io/latest/docs/setup/getting-started/#download
+
+```bash
+minikube start --cpus=4 --memory=6144
+istioctl install --set profile=demo -y
+kubectl -n istio-system get pods   # istiod et istio-ingressgateway en Running
+```
+
+### 2. Activer l'injection du proxy Envoy et déployer
+
+```bash
+kubectl label namespace default istio-injection=enabled
+kubectl apply -f k8s/
+kubectl get pods            # attendre 2 pods cars en Running avec READY 2/2 (application + proxy)
+```
+
+`kubectl apply -f k8s/` échoue sur `gateway.yaml` (`no matches for kind "Gateway"`) si Istio n'est pas installé. Si des pods `cars` tournaient déjà avant le `label`, les recréer pour qu'ils reçoivent le proxy : `kubectl rollout restart deployment/cars`.
+
+### 3. Appeler l'API via la gateway
+
+Le plus simple, qui marche sur tous les systèmes (laisser le terminal ouvert) :
+
+```bash
+kubectl -n istio-system port-forward svc/istio-ingressgateway 8080:80
+```
+
+Puis, dans un autre terminal :
+
+```bash
+curl localhost:8080/api/cars
+curl -i localhost:8080/actuator/health   # 404 : non exposé par la gateway
+```
+
+Variante avec `minikube tunnel` (dans un terminal séparé), qui donne une adresse externe au service `LoadBalancer` de la gateway :
+
+```bash
+kubectl -n istio-system get svc istio-ingressgateway   # colonne EXTERNAL-IP
+curl <EXTERNAL-IP>/api/cars
+```
+
+Vérifier la configuration Istio du namespace : `istioctl analyze`.
 
 À savoir : avec 2 réplicas et des données en mémoire, chaque pod a sa propre liste. Une voiture ajoutée via un pod n'apparaît pas forcément à la requête suivante. La base de données du palier 16 corrigera ce point.
 
@@ -100,5 +148,6 @@ kubectl rollout undo deployment/cars
 │   └── cars/          microservice Spring Boot + Dockerfile
 └── k8s/
     ├── cars-deployment.yaml
-    └── cars-service.yaml
+    ├── cars-service.yaml
+    └── gateway.yaml   Gateway, VirtualService et DestinationRule Istio
 ```
