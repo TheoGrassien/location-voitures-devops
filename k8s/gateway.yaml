@@ -1,7 +1,12 @@
-# Point d'entrée unique du cluster : la gateway Istio (palier 12).
+# Routage Istio : entrée externe par la gateway (palier 12) et appels internes
+# reservations → cars à travers le service mesh (palier 14).
+#
+#   client ─▶ istio-ingressgateway ─┬─ /api/cars ──────────▶ cars
+#                                   └─ /api/reservations ──▶ reservations ─▶ cars
+#
 # Le pod istio-ingressgateway (installé avec Istio, namespace istio-system)
-# reçoit le trafic HTTP externe ; le VirtualService l'aiguille vers les services
-# selon le chemin. Les services ne sont plus exposés directement (ClusterIP).
+# reçoit le trafic HTTP externe. Les services ne sont pas exposés directement
+# (ClusterIP).
 apiVersion: networking.istio.io/v1
 kind: Gateway
 metadata:
@@ -17,8 +22,7 @@ spec:
       hosts:
         - "*"
 ---
-# Règles de routage. Chaque nouveau service (reservations au palier 14…)
-# ajoutera ici son propre bloc match/route.
+# Routes externes, appliquées par la gateway selon le chemin de l'URL.
 apiVersion: networking.istio.io/v1
 kind: VirtualService
 metadata:
@@ -43,11 +47,51 @@ spec:
         attempts: 3
         perTryTimeout: 3s
         retryOn: connect-failure,refused-stream,503
+    - name: reservations
+      match:
+        - uri:
+            prefix: /api/reservations
+      route:
+        - destination:
+            host: reservations
+            port:
+              number: 8080
+      timeout: 15s
+      retries:
+        # Uniquement les échecs où la requête n'a pas atteint l'application :
+        # rejouer un POST déjà traité créerait une réservation en double.
+        attempts: 2
+        perTryTimeout: 7s
+        retryOn: connect-failure,refused-stream
 # Tout autre chemin (dont /actuator) reçoit un 404 de la gateway :
 # les endpoints de santé restent internes au cluster.
 ---
-# Politique de trafic vers les pods cars : répartition vers le pod le moins
-# chargé et éjection temporaire d'un pod qui renvoie des erreurs 5xx en série.
+# Appels internes au cluster vers cars (depuis reservations). Sans champ
+# "gateways", ce VirtualService s'applique aux proxys Envoy des pods (le "mesh").
+# GET et PATCH {"available": ...} sont idempotents : les rejouer est sans risque.
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: cars-internal
+spec:
+  hosts:
+    - cars
+  http:
+    - route:
+        - destination:
+            host: cars
+            port:
+              number: 8080
+      timeout: 4s
+      retries:
+        attempts: 3
+        perTryTimeout: 2s
+        retryOn: connect-failure,refused-stream,reset,503
+---
+# Politique de trafic vers les pods cars, pour la gateway comme pour reservations.
+# Pas d'éjection des pods en erreur (outlierDetection) tant qu'il n'y a qu'un
+# réplica : Istio éjecterait l'unique pod et couperait le service 30 s. Elle sera
+# ajoutée au palier 16, avec le retour à 2 réplicas.
 apiVersion: networking.istio.io/v1
 kind: DestinationRule
 metadata:
@@ -57,8 +101,3 @@ spec:
   trafficPolicy:
     loadBalancer:
       simple: LEAST_REQUEST
-    outlierDetection:
-      consecutive5xxErrors: 3
-      interval: 30s
-      baseEjectionTime: 30s
-      maxEjectionPercent: 50
