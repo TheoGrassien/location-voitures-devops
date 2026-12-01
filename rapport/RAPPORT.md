@@ -313,13 +313,25 @@ reservations ──publie──▶ location.events (topic)
 
 ### 7.8 Résultat
 
-> 📷 *Capture à ajouter : `kubectl get pods` avec `cars`, `reservations`, `notifications` et `rabbitmq-0` en `2/2 Running`.*
+Les quatre pods en `2/2 Running`, RabbitMQ compris, chacun avec son proxy Envoy :
 
-> 📷 *Capture à ajouter : une réservation puis son annulation via la gateway, puis `GET /api/notifications` qui montre les deux messages.*
+![Pods du palier 15](images/p15-pods.png)
 
-> 📷 *Capture à ajouter : l'interface RabbitMQ, onglet Exchanges → `location.events`, avec la liaison `reservation.*` vers la queue de notifications.*
+Une réservation puis son annulation via la gateway. `notifications` n'a reçu aucun appel direct : il a appris les deux changements par les événements `reservation.created` et `reservation.cancelled`, et a produit un message pour chacun :
 
-> 📷 *Capture à ajouter : `notifications` arrêté (`replicas=0`), une réservation, et la queue `notifications.reservation-events` avec 1 message en attente dans l'interface RabbitMQ.*
+![Réservation, annulation et notifications](images/p15-reservation-notifications.png)
+
+L'exchange `location.events` dans l'interface RabbitMQ : type `topic`, durable. Il est lié à la queue `notifications.reservation-events` par la clé `reservation.*`, déclarée au démarrage de `notifications` :
+
+![Liaison de l'exchange vers la queue](images/p15-liaison-exchange.png)
+
+`notifications` est arrêté (`kubectl scale deployment/notifications --replicas=0`), et une réservation est faite. Elle réussit normalement : `reservations` ne dépend pas de `notifications`.
+
+![Réservation avec le consommateur arrêté](images/p15-reservation-consommateur-arrete.png)
+
+L'événement n'est pas perdu : il attend dans la queue durable (1 message *Ready*). La queue porte les marques `D` (durable), `DLX` et `DLK` (dead-letter exchange et clé), et sa dead-letter queue `.dlq` est vide :
+
+![Message en attente dans la queue](images/p15-queue-en-attente.png)
 
 > 📷 *Capture à ajouter : après `replicas=1`, `GET /api/notifications` montre la notification de cette réservation, et la queue est revenue à 0.*
 
