@@ -1,0 +1,16 @@
+# Service interne : accès externe uniquement par la gateway Istio (gateway.yaml)
+apiVersion: v1
+kind: Service
+metadata:
+  name: notifications
+  labels:
+    app: notifications
+spec:
+  type: ClusterIP
+  selector:
+    app: notifications
+  ports:
+    # Le nom "http" indique le protocole au proxy Istio
+    - name: http
+      port: 8080
+      targetPort: 8080
