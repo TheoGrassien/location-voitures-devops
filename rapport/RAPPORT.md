@@ -22,7 +22,7 @@ L'objectif du projet est surtout d'intégrer les technologies du cours : microse
 | 10/20 | Service `cars`, image Docker publiée sur Docker Hub, Deployment et Service Kubernetes | fait |
 | 12/20 | Gateway Istio : point d'entrée unique du cluster | fait, testé sur Minikube |
 | 14/20 | Service `reservations` qui appelle `cars` en REST, à travers le service mesh | fait, testé sur Minikube |
-| 15/20 | Service `notifications` relié par des événements RabbitMQ | code et tests faits (avec un vrai RabbitMQ), à valider sur Minikube |
+| 15/20 | Service `notifications` relié par des événements RabbitMQ | fait, testé sur Minikube |
 | 16/20 | Base de données | à venir |
 | 18/20 | Sécurité du cluster (RBAC, mTLS…) | à venir |
 | 20/20 | Déploiement dans un cloud | à venir |
@@ -333,9 +333,15 @@ L'événement n'est pas perdu : il attend dans la queue durable (1 message *Read
 
 ![Message en attente dans la queue](images/p15-queue-en-attente.png)
 
-> 📷 *Capture à ajouter : après `replicas=1`, `GET /api/notifications` montre la notification de cette réservation, et la queue est revenue à 0.*
+`notifications` est redémarré (`replicas=1`). Il consomme le message en attente et la queue revient à 0 :
 
-> 📷 *Capture à ajouter : un message invalide publié à la main dans l'interface RabbitMQ (Exchanges → `location.events` → Publish message), qui se retrouve dans `notifications.reservation-events.dlq`.*
+![Queue vidée au retour du consommateur](images/p15-queue-videe.png)
+
+> 📷 *Capture à ajouter : `curl localhost:8080/api/notifications` après le redémarrage, avec la confirmation envoyée à Bob Durand.*
+
+Un message invalide (`{ceci n'est pas du JSON`) est publié à la main dans `location.events` avec la clé `reservation.created`, depuis l'interface RabbitMQ. `notifications` ne peut pas le lire et le rejette. RabbitMQ le reroute alors vers la dead-letter queue, au lieu de le perdre ou de le rejouer sans fin. L'en-tête `x-death` garde la trace de l'incident : queue d'origine, clé de routage et raison (`rejected`). Le message reste disponible pour analyse :
+
+![Message rejeté dans la dead-letter queue](images/p15-dead-letter.png)
 
 ## 8. Tester le projet
 

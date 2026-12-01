@@ -10,7 +10,7 @@ Remise le 7 février sur Moodle : code sur GitHub et mini rapport (explications,
 | 10/20 | Service `cars` (catalogue), image Docker, Docker Hub, Deployment + Service Kubernetes | fait |
 | 12/20 | Gateway Istio : point d'entrée unique, routage `/api/cars` vers `cars` | fait, testé sur Minikube |
 | 14/20 | Service `reservations`, qui appelle `cars` en REST à travers le service mesh | fait, testé sur Minikube |
-| 15/20 | Service `notifications`, relié à `reservations` par des événements RabbitMQ (`reservation.created`, `reservation.cancelled`) | code et tests faits (avec un vrai RabbitMQ), à valider sur Minikube |
+| 15/20 | Service `notifications`, relié à `reservations` par des événements RabbitMQ (`reservation.created`, `reservation.cancelled`) | fait, testé sur Minikube |
 | 16/20 | Base de données (MySQL ou PostgreSQL), et/ou accès à un système de fichiers | à faire |
 | 18/20 | Sécurité du cluster : RBAC Kubernetes, mTLS via le service mesh, sécurité du registre d'images | à faire |
 | 20/20 | Déploiement dans un cloud et/ou cluster sécurisé | à faire |
