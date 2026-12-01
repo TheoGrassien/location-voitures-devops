@@ -1,0 +1,96 @@
+# Broker de messages RabbitMQ (palier 15), avec l'interface d'administration.
+#
+# StatefulSet plutôt que Deployment : RabbitMQ range ses données sous le nom de
+# son nœud (rabbit@rabbitmq-0), qui doit rester le même d'un redémarrage à
+# l'autre, et le volume persistant garde les queues durables et leurs messages.
+#
+# Identifiants lus dans le Secret rabbitmq-credentials, créé à la main (voir
+# README) pour qu'aucun mot de passe ne soit versionné dans Git. RabbitMQ ne les
+# applique qu'au premier démarrage, sur un volume vide.
+apiVersion: v1
+kind: Service
+metadata:
+  name: rabbitmq
+  labels:
+    app: rabbitmq
+spec:
+  type: ClusterIP
+  selector:
+    app: rabbitmq
+  ports:
+    # Préfixes de nom lus par Istio : "tcp-" pour AMQP, "http-" pour l'interface web
+    - name: tcp-amqp
+      port: 5672
+      targetPort: 5672
+    - name: http-management
+      port: 15672
+      targetPort: 15672
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: rabbitmq
+  labels:
+    app: rabbitmq
+spec:
+  serviceName: rabbitmq
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rabbitmq
+  template:
+    metadata:
+      labels:
+        app: rabbitmq
+        version: v1
+      annotations:
+        # Ports internes d'Erlang (annuaire des nœuds et communication avec les
+        # outils en ligne de commande) : laissés hors du proxy Envoy
+        traffic.sidecar.istio.io/excludeInboundPorts: "4369,25672"
+        traffic.sidecar.istio.io/excludeOutboundPorts: "4369,25672"
+    spec:
+      containers:
+        - name: rabbitmq
+          image: rabbitmq:4.1-management
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 5672
+            - containerPort: 15672
+          env:
+            - name: RABBITMQ_DEFAULT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: rabbitmq-credentials
+                  key: username
+            - name: RABBITMQ_DEFAULT_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: rabbitmq-credentials
+                  key: password
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 512Mi
+          readinessProbe:
+            tcpSocket:
+              port: 5672
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 5672
+            initialDelaySeconds: 60
+            periodSeconds: 20
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/rabbitmq
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi

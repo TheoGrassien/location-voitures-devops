@@ -11,17 +11,20 @@ import org.springframework.web.server.ResponseStatusException;
 
 /**
  * Règles métier des réservations. Chaque réservation ou annulation interroge
- * puis met à jour le service cars.
+ * puis met à jour le service cars (REST), et publie un événement (RabbitMQ).
  */
 @Service
 public class ReservationService {
 
     private final ReservationRepository repository;
     private final CarsClient cars;
+    private final ReservationEventPublisher events;
 
-    public ReservationService(ReservationRepository repository, CarsClient cars) {
+    public ReservationService(ReservationRepository repository, CarsClient cars,
+            ReservationEventPublisher events) {
         this.repository = repository;
         this.cars = cars;
+        this.events = events;
     }
 
     public List<Reservation> findAll() {
@@ -38,8 +41,9 @@ public class ReservationService {
      * 1. demande la voiture à cars (existe ? disponible ? prix ?) ;
      * 2. calcule le prix total ;
      * 3. marque la voiture louée dans cars ;
-     * 4. enregistre la réservation.
-     * Si cars ne répond pas, rien n'est enregistré (503).
+     * 4. enregistre la réservation ;
+     * 5. publie l'événement reservation.created.
+     * Si cars ne répond pas, rien n'est enregistré ni publié (503).
      */
     public Reservation create(ReservationRequests.CreateReservation request) {
         Car car = cars.findCar(request.carId())
@@ -57,12 +61,14 @@ public class ReservationService {
 
         cars.setAvailability(car.id(), false);
 
-        return repository.save(new Reservation(null, car.id(), car.label(),
+        Reservation saved = repository.save(new Reservation(null, car.id(), car.label(),
                 request.customerName(), request.startDate(), request.endDate(), days,
                 totalPrice, Reservation.Status.CONFIRMED));
+        events.publish(ReservationEvent.CREATED, saved);
+        return saved;
     }
 
-    /** Annule la réservation et rend la voiture disponible dans cars. */
+    /** Annule la réservation, rend la voiture disponible dans cars et publie reservation.cancelled. */
     public Reservation cancel(Long id) {
         Reservation reservation = get(id);
         if (reservation.status() == Reservation.Status.CANCELLED) {
@@ -70,6 +76,8 @@ public class ReservationService {
                     "La réservation " + id + " est déjà annulée");
         }
         cars.setAvailability(reservation.carId(), true);
-        return repository.save(reservation.cancelled());
+        Reservation cancelled = repository.save(reservation.cancelled());
+        events.publish(ReservationEvent.CANCELLED, cancelled);
+        return cancelled;
     }
 }

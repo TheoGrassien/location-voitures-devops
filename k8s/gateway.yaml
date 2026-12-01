@@ -1,8 +1,12 @@
 # Routage Istio : entrée externe par la gateway (palier 12) et appels internes
 # reservations → cars à travers le service mesh (palier 14).
 #
-#   client ─▶ istio-ingressgateway ─┬─ /api/cars ──────────▶ cars
-#                                   └─ /api/reservations ──▶ reservations ─▶ cars
+#   client ─▶ istio-ingressgateway ─┬─ /api/cars ───────────▶ cars
+#                                   ├─ /api/reservations ───▶ reservations ─▶ cars
+#                                   └─ /api/notifications ──▶ notifications
+#
+# Les événements reservations ─▶ RabbitMQ ─▶ notifications (palier 15) circulent
+# en AMQP (TCP) à travers les proxys Envoy, sans passer par la gateway.
 #
 # Le pod istio-ingressgateway (installé avec Istio, namespace istio-system)
 # reçoit le trafic HTTP externe. Les services ne sont pas exposés directement
@@ -63,6 +67,20 @@ spec:
         attempts: 2
         perTryTimeout: 7s
         retryOn: connect-failure,refused-stream
+    - name: notifications
+      match:
+        - uri:
+            prefix: /api/notifications
+      route:
+        - destination:
+            host: notifications
+            port:
+              number: 8080
+      timeout: 10s
+      retries:
+        attempts: 3
+        perTryTimeout: 3s
+        retryOn: connect-failure,refused-stream,503
 # Tout autre chemin (dont /actuator) reçoit un 404 de la gateway :
 # les endpoints de santé restent internes au cluster.
 ---
