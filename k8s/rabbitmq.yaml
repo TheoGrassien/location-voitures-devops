@@ -78,15 +78,18 @@ spec:
             tcpSocket:
               port: 5672
             periodSeconds: 10
+            timeoutSeconds: 5
             failureThreshold: 30
           readinessProbe:
             tcpSocket:
               port: 5672
             periodSeconds: 10
+            timeoutSeconds: 5
           livenessProbe:
             tcpSocket:
               port: 5672
             periodSeconds: 20
+            timeoutSeconds: 5
           volumeMounts:
             - name: data
               mountPath: /var/lib/rabbitmq

@@ -234,7 +234,11 @@ Réplicas : depuis que leurs données sont en base, les trois services peuvent t
 Les manifests restent à 1 réplica par défaut, pour ménager la mémoire de Minikube : avec Istio, trois services Java et trois bases, les 4,5 Go saturent si tout démarre en double (l'API Kubernetes ne répond plus : `TLS handshake timeout`). Pour la même raison :
 
 - les mises à jour remplacent les pods un par un (`maxSurge: 0`) au lieu de faire tourner l'ancienne et la nouvelle version côte à côte ;
-- une `startupProbe` laisse jusqu'à 5 minutes à chaque service pour démarrer. Sans elle, sur une machine chargée, la liveness tuait les pods Java avant la fin de leur démarrage, et ils redémarraient en boucle.
+- une `startupProbe` laisse jusqu'à 5 minutes à chaque service et à chaque base pour démarrer. Sans elle, sur une machine chargée, la liveness tuait les pods Java avant la fin de leur démarrage, et ils redémarraient en boucle ;
+- les sondes attendent 5 s la réponse (`timeoutSeconds`, 1 s par défaut) : sur une machine chargée, un pod sain mais lent ne doit pas passer pour défaillant ;
+- les services Java démarrent avec `JAVA_TOOL_OPTIONS="-XX:TieredStopAtLevel=1 -XX:+UseSerialGC"` (compilation JIT simple, ramasse-miettes série). Mesuré sur `cars` : 2 à 2,6 fois moins de CPU pour démarrer (14 s → 5,4 s de CPU sur 4 cœurs), démarrage deux fois plus rapide sur un seul cœur. Le service est un peu moins optimisé ensuite, sans effet au trafic de ce projet.
+
+Le facteur limitant mesuré sur Minikube était le CPU, pas la mémoire : `load average` de 87 pour 4 cœurs, pods Java mettant plus d'une minute à démarrer, alors que la mémoire disponible restait de 1,9 Go.
 
 ### 1. Installer Istio (une seule fois)
 

@@ -35,6 +35,11 @@ spec:
           ports:
             - containerPort: 8080
           env:
+            # Démarrage moins gourmand en CPU (mesuré : 2 à 2,6 fois moins de CPU pour
+            # démarrer cars) : compilation JIT simple (C1) et ramasse-miettes série.
+            # Moins d'optimisations à l'exécution, sans effet au trafic de ce projet.
+            - name: JAVA_TOOL_OPTIONS
+              value: "-XX:TieredStopAtLevel=1 -XX:+UseSerialGC"
             # Base "cars" de l'instance PostgreSQL (postgres.yaml), avec son propre utilisateur
             - name: SPRING_DATASOURCE_URL
               value: jdbc:postgresql://postgres:5432/cars
@@ -59,14 +64,17 @@ spec:
               path: /actuator/health/liveness
               port: 8080
             periodSeconds: 5
+            timeoutSeconds: 5
             failureThreshold: 60
           readinessProbe:
             httpGet:
               path: /actuator/health/readiness
               port: 8080
             periodSeconds: 5
+            timeoutSeconds: 5
           livenessProbe:
             httpGet:
               path: /actuator/health/liveness
               port: 8080
             periodSeconds: 10
+            timeoutSeconds: 5
