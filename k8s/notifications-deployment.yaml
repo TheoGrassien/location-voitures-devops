@@ -10,6 +10,13 @@ spec:
   # qui se partagent la queue (kubectl scale deployment notifications --replicas=2).
   # 1 seul par défaut pour ménager la mémoire de Minikube.
   replicas: 1
+  # Mise à jour pod par pod : l'ancien pod est arrêté avant que le nouveau démarre,
+  # pour ne jamais avoir les deux versions en mémoire en même temps sur Minikube.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       app: notifications
@@ -54,15 +61,22 @@ spec:
               memory: 256Mi
             limits:
               memory: 512Mi
+          # Jusqu'à 5 minutes pour démarrer (60 × 5 s) avant que la liveness ne s'applique :
+          # sur une machine chargée, Spring Boot peut dépasser la minute, et la liveness
+          # tuerait le pod avant la fin de son démarrage, qui recommencerait en boucle.
+          startupProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8080
+            periodSeconds: 5
+            failureThreshold: 60
           readinessProbe:
             httpGet:
               path: /actuator/health/readiness
               port: 8080
-            initialDelaySeconds: 10
             periodSeconds: 5
           livenessProbe:
             httpGet:
               path: /actuator/health/liveness
               port: 8080
-            initialDelaySeconds: 30
             periodSeconds: 10

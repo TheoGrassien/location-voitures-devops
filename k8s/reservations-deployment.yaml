@@ -5,10 +5,19 @@ metadata:
   labels:
     app: reservations
 spec:
-  # 2 réplicas depuis le palier 16 : réservations et outbox dans PostgreSQL.
-  # Deux réservations simultanées de la même voiture, une sur chaque pod, ne
-  # peuvent pas réussir toutes les deux (verrou en base, voir CarLocks).
-  replicas: 2
+  # Depuis le palier 16, réservations et outbox sont dans PostgreSQL : le service peut
+  # passer à 2 réplicas (kubectl scale deployment reservations --replicas=2). Deux
+  # réservations simultanées de la même voiture, une sur chaque pod, ne peuvent pas
+  # réussir toutes les deux (verrou en base, voir CarLocks).
+  # 1 seul par défaut, pour ménager la mémoire de Minikube (voir cars-deployment.yaml).
+  replicas: 1
+  # Mise à jour pod par pod : l'ancien pod est arrêté avant que le nouveau démarre,
+  # pour ne jamais avoir les deux versions en mémoire en même temps sur Minikube.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       app: reservations
@@ -59,15 +68,22 @@ spec:
               memory: 256Mi
             limits:
               memory: 512Mi
+          # Jusqu'à 5 minutes pour démarrer (60 × 5 s) avant que la liveness ne s'applique :
+          # sur une machine chargée, Spring Boot peut dépasser la minute, et la liveness
+          # tuerait le pod avant la fin de son démarrage, qui recommencerait en boucle.
+          startupProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8080
+            periodSeconds: 5
+            failureThreshold: 60
           readinessProbe:
             httpGet:
               path: /actuator/health/readiness
               port: 8080
-            initialDelaySeconds: 10
             periodSeconds: 5
           livenessProbe:
             httpGet:
               path: /actuator/health/liveness
               port: 8080
-            initialDelaySeconds: 30
             periodSeconds: 10

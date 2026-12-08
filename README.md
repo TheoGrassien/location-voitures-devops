@@ -229,13 +229,18 @@ Les services ne sont pas exposés directement (Services `ClusterIP`) : tout le t
 
 Les autres chemins, dont `/actuator/*`, renvoient 404 à la gateway : la santé des pods reste interne au cluster.
 
-Réplicas : 2 pour `cars` et `reservations` depuis que leurs données sont en base. `notifications` reste à 1 pour ménager la mémoire de Minikube, mais peut passer à 2 (`kubectl scale`) : les pods se partagent alors la queue, et l'idempotence tient grâce à MongoDB. Avec 2 pods `cars`, la `DestinationRule` écarte 30 s un pod qui enchaîne les erreurs 5xx (*outlier detection*), sans jamais écarter les deux.
+Réplicas : depuis que leurs données sont en base, les trois services peuvent tourner à plusieurs pods (`kubectl scale deployment cars --replicas=2`). Les pods `notifications` se partagent alors la queue, et l'idempotence tient grâce à MongoDB. Avec 2 pods `cars`, la `DestinationRule` écarte 30 s un pod qui enchaîne les erreurs 5xx (*outlier detection*), sans jamais écarter les deux.
+
+Les manifests restent à 1 réplica par défaut, pour ménager la mémoire de Minikube : avec Istio, trois services Java et trois bases, les 4,5 Go saturent si tout démarre en double (l'API Kubernetes ne répond plus : `TLS handshake timeout`). Pour la même raison :
+
+- les mises à jour remplacent les pods un par un (`maxSurge: 0`) au lieu de faire tourner l'ancienne et la nouvelle version côte à côte ;
+- une `startupProbe` laisse jusqu'à 5 minutes à chaque service pour démarrer. Sans elle, sur une machine chargée, la liveness tuait les pods Java avant la fin de leur démarrage, et ils redémarraient en boucle.
 
 ### 1. Installer Istio (une seule fois)
 
 Télécharger `istioctl` (version 1.22 ou plus récente, pour l'API `networking.istio.io/v1`) : https://istio.io/latest/docs/setup/getting-started/#download
 
-Docker Desktop doit disposer d'au moins 5 Go de mémoire (Settings → Resources), sinon `minikube start` refuse la valeur demandée. Avec Istio, cinq pods Java, RabbitMQ, PostgreSQL et MongoDB, les 4,5 Go de Minikube sont justes : si des pods restent en `Pending` (`kubectl describe pod <nom>` : *Insufficient memory*), repasser `cars` et `reservations` à 1 réplica avec `kubectl scale`. Sur macOS, `brew install istioctl` évite le blocage Gatekeeper du binaire téléchargé.
+Docker Desktop doit disposer d'au moins 5 Go de mémoire (Settings → Resources), sinon `minikube start` refuse la valeur demandée. Avec Istio, cinq pods Java, RabbitMQ, PostgreSQL et MongoDB, les 4,5 Go de Minikube sont justes : démarrer en deux temps (étape 3) et ne passer à 2 réplicas que le temps d'une démonstration. Sur macOS, `brew install istioctl` évite le blocage Gatekeeper du binaire téléchargé.
 
 ```bash
 minikube start --cpus=4 --memory=4608
@@ -263,13 +268,49 @@ RabbitMQ, PostgreSQL et MongoDB n'appliquent ces identifiants qu'au premier dém
 
 ### 3. Activer l'injection du proxy Envoy et déployer
 
+Démarrer d'abord les bases et RabbitMQ, puis les services : tout lancer d'un coup sature Minikube.
+
 ```bash
 kubectl label namespace default istio-injection=enabled
+```
+
+```bash
+kubectl apply -f k8s/postgres.yaml -f k8s/mongodb.yaml -f k8s/rabbitmq.yaml
+```
+
+```bash
+kubectl get pods            # attendre postgres-0, mongodb-0 et rabbitmq-0 en Running avec READY 2/2 (application + proxy)
+```
+
+```bash
 kubectl apply -f k8s/
-kubectl get pods            # attendre tous les pods en Running avec READY 2/2 (application + proxy)
+```
+
+```bash
+kubectl get pods            # attendre tous les pods en 2/2
+```
+
+Après un redémarrage de Minikube, tous les pods repartent en même temps. Si l'API ne répond plus (`TLS handshake timeout`), attendre une ou deux minutes ; sinon, mettre les services à zéro dès qu'elle répond, puis les relancer quand les bases sont prêtes :
+
+```bash
+kubectl scale deployment cars reservations notifications --replicas=0
+```
+
+```bash
+kubectl scale deployment cars reservations notifications --replicas=1
 ```
 
 RabbitMQ met environ une minute à démarrer. En attendant, `reservations` et `notifications` journalisent des erreurs de connexion puis se reconnectent seuls. `cars` et `reservations` attendent aussi PostgreSQL (Flyway retente la connexion) ; un pod peut tout de même redémarrer une fois au premier déploiement.
+
+Démonstration de la montée en charge, puis retour à 1 réplica :
+
+```bash
+kubectl scale deployment cars reservations --replicas=2
+```
+
+```bash
+kubectl scale deployment cars reservations --replicas=1
+```
 
 `kubectl apply -f k8s/` échoue sur `gateway.yaml` (`no matches for kind "Gateway"`) si Istio n'est pas installé. Si des pods tournaient déjà avant le `label`, les recréer pour qu'ils reçoivent le proxy : `kubectl rollout restart deployment/cars`.
 
@@ -334,7 +375,7 @@ Manipulations de démo :
 
 ```bash
 kubectl scale deployment/cars --replicas=0      # cars en panne : POST /api/reservations répond 503
-kubectl scale deployment/cars --replicas=2
+kubectl scale deployment/cars --replicas=1
 kubectl scale statefulset/rabbitmq --replicas=0 # RabbitMQ en panne : la réservation réussit, l'événement attend dans l'outbox
 kubectl scale statefulset/rabbitmq --replicas=1 # au retour de RabbitMQ, il est publié et la notification arrive
 kubectl delete pod -l app=reservations          # pods recréés : les réservations sont toujours là (PostgreSQL)

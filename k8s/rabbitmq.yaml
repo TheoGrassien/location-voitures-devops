@@ -73,15 +73,19 @@ spec:
               memory: 256Mi
             limits:
               memory: 512Mi
+          # Jusqu'à 5 minutes pour démarrer (30 × 10 s) avant que la liveness ne s'applique
+          startupProbe:
+            tcpSocket:
+              port: 5672
+            periodSeconds: 10
+            failureThreshold: 30
           readinessProbe:
             tcpSocket:
               port: 5672
-            initialDelaySeconds: 15
             periodSeconds: 10
           livenessProbe:
             tcpSocket:
               port: 5672
-            initialDelaySeconds: 60
             periodSeconds: 20
           volumeMounts:
             - name: data

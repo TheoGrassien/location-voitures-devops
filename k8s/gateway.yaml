@@ -110,7 +110,9 @@ spec:
 # chaque requête va au pod qui en traite le moins (LEAST_REQUEST), et un pod qui
 # renvoie 5 erreurs 5xx d'affilée est écarté 30 s (outlierDetection), le temps
 # qu'il se rétablisse. Au plus la moitié des pods peut être écartée : avec 2
-# réplicas, il en reste toujours un.
+# réplicas (kubectl scale), il en reste toujours un. Avec 1 seul réplica (défaut),
+# Envoy peut tout de même écarter l'unique pod : cars reste alors injoignable
+# jusqu'à 30 s après 5 erreurs d'affilée (par exemple pendant une coupure de PostgreSQL).
 apiVersion: networking.istio.io/v1
 kind: DestinationRule
 metadata:
