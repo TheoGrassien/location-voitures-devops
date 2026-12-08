@@ -321,13 +321,13 @@ Onglets utiles : *Exchanges* → `location.events` (liaisons), *Queues* → `not
 ### 6. Regarder dans les bases
 
 ```bash
-kubectl exec -it postgres-0 -c postgres -- psql -U postgres -d reservations -c 'select id, customer_name, status from reservation'
-kubectl exec -it postgres-0 -c postgres -- psql -U postgres -d reservations -c 'select id, event_type, published_at from outbox_event'
-kubectl exec -it postgres-0 -c postgres -- psql -U postgres -d cars -c 'select id, model, available from car'
+kubectl exec postgres-0 -c postgres -- psql -U postgres -d reservations -c 'select id, customer_name, status from reservation'
+kubectl exec postgres-0 -c postgres -- psql -U postgres -d reservations -c 'select id, event_type, published_at from outbox_event'
+kubectl exec postgres-0 -c postgres -- psql -U postgres -d cars -c 'select id, model, available from car'
 ```
 
 ```bash
-kubectl exec -it mongodb-0 -c mongodb -- sh -c 'mongosh -u admin -p "$MONGO_INITDB_ROOT_PASSWORD" --quiet notifications --eval "db.reservation_views.find()"'
+kubectl exec mongodb-0 -c mongodb -- sh -c 'mongosh -u admin -p "$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase admin --quiet notifications --eval "db.reservation_views.find()"'
 ```
 
 Manipulations de démo :
