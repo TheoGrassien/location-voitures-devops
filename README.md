@@ -11,7 +11,7 @@ Remise le 7 février sur Moodle : code sur GitHub et mini rapport (explications,
 | 12/20 | Gateway Istio : point d'entrée unique, routage `/api/cars` vers `cars` | fait, testé sur Minikube |
 | 14/20 | Service `reservations`, qui appelle `cars` en REST à travers le service mesh | fait, testé sur Minikube |
 | 15/20 | Service `notifications`, relié à `reservations` par des événements RabbitMQ (`reservation.created`, `reservation.cancelled`) | fait, testé sur Minikube |
-| 16/20 | Bases de données : PostgreSQL pour `cars` et `reservations` (une base par service, pattern *outbox*), MongoDB pour la projection de `notifications` | fait, à tester sur Minikube |
+| 16/20 | Bases de données : PostgreSQL pour `cars` et `reservations` (une base par service, pattern *outbox*), MongoDB pour la projection de `notifications` | fait, testé sur Minikube |
 | 18/20 | Sécurité du cluster : RBAC Kubernetes, mTLS via le service mesh, sécurité du registre d'images | à faire |
 | 20/20 | Déploiement dans un cloud et/ou cluster sécurisé | à faire |
 | Rendu | Mini rapport avec captures d'écran, rédigé à part et déposé en PDF sur Moodle | en cours, complété à chaque palier |
