@@ -3,17 +3,17 @@ package fr.efrei.cars;
 import java.util.List;
 import java.util.Optional;
 
+import org.springframework.data.repository.ListCrudRepository;
+
 /**
- * Accès aux voitures. L'implémentation actuelle est en mémoire ;
- * au palier 16 elle sera remplacée par un repository Spring Data.
+ * Accès à la table {@code car}. Spring Data JDBC génère l'implémentation et le SQL
+ * à partir du nom des méthodes (findByAvailableOrderById → WHERE available = ? ORDER BY id).
  */
-public interface CarRepository {
+public interface CarRepository extends ListCrudRepository<Car, Long> {
 
-    List<Car> findAll();
+    List<Car> findAllByOrderById();
 
-    Optional<Car> findById(Long id);
+    List<Car> findByAvailableOrderById(boolean available);
 
     Optional<Car> findByLicensePlate(String licensePlate);
-
-    Car save(Car car);
 }

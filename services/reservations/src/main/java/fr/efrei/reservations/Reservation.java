@@ -3,12 +3,15 @@ package fr.efrei.reservations;
 import java.math.BigDecimal;
 import java.time.LocalDate;
 
+import org.springframework.data.annotation.Id;
+
 /**
- * Une réservation de voiture. Le prix total est figé à la création, à partir du
- * prix par jour renvoyé par le service cars.
+ * Une réservation de voiture, enregistrée dans la table {@code reservation}.
+ * Le prix total est figé à la création, à partir du prix par jour renvoyé par le
+ * service cars.
  */
 public record Reservation(
-        Long id,
+        @Id Long id,
         Long carId,
         String carLabel,
         String customerName,

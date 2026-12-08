@@ -1,0 +1,131 @@
+# Base PostgreSQL (palier 16) des services cars et reservations.
+#
+# Une base par microservice : une seule instance PostgreSQL (pour économiser la
+# mémoire de Minikube), mais deux bases distinctes, "cars" et "reservations",
+# chacune avec son propre utilisateur qui n'a accès qu'à la sienne. Aucun service
+# ne lit les tables d'un autre : ils communiquent par REST et par événements.
+#
+# Les tables sont créées par chaque service au démarrage (migrations Flyway) ;
+# PostgreSQL ne crée ici que les bases et les utilisateurs.
+#
+# Mots de passe lus dans le Secret postgres-credentials, créé à la main (voir
+# README). Le script d'initialisation ne s'exécute qu'au premier démarrage, sur
+# un volume vide.
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  labels:
+    app: postgres
+spec:
+  type: ClusterIP
+  selector:
+    app: postgres
+  ports:
+    # Préfixe "tcp-" : Istio transporte le protocole PostgreSQL sans l'interpréter
+    - name: tcp-postgres
+      port: 5432
+      targetPort: 5432
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init
+data:
+  # Exécuté par l'image officielle au premier démarrage (dossier docker-entrypoint-initdb.d).
+  # Les mots de passe passent par des variables psql (:'...'), jamais collés dans le SQL.
+  01-bases-par-service.sh: |
+    #!/bin/sh
+    set -e
+    psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname postgres \
+         -v cars_password="$CARS_DB_PASSWORD" \
+         -v reservations_password="$RESERVATIONS_DB_PASSWORD" <<'SQL'
+    CREATE ROLE cars LOGIN PASSWORD :'cars_password';
+    CREATE DATABASE cars OWNER cars;
+    REVOKE ALL ON DATABASE cars FROM PUBLIC;
+
+    CREATE ROLE reservations LOGIN PASSWORD :'reservations_password';
+    CREATE DATABASE reservations OWNER reservations;
+    REVOKE ALL ON DATABASE reservations FROM PUBLIC;
+    SQL
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  labels:
+    app: postgres
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+        version: v1
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:17-alpine
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 5432
+          env:
+            - name: POSTGRES_USER
+              value: postgres
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: admin-password
+            - name: CARS_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: cars-password
+            - name: RESERVATIONS_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: reservations-password
+            # Sous-dossier du volume : PostgreSQL refuse un dossier de données non vide
+            # (le volume peut contenir lost+found)
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 256Mi
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "postgres"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "postgres"]
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+      volumes:
+        - name: init
+          configMap:
+            name: postgres-init
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi

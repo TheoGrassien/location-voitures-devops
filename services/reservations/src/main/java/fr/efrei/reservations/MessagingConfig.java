@@ -4,8 +4,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.amqp.core.ExchangeBuilder;
 import org.springframework.amqp.core.TopicExchange;
-import org.springframework.amqp.support.converter.JacksonJsonMessageConverter;
-import org.springframework.amqp.support.converter.MessageConverter;
 import org.springframework.boot.rabbitmq.autoconfigure.RabbitTemplateCustomizer;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -13,6 +11,9 @@ import org.springframework.context.annotation.Configuration;
 /**
  * Côté producteur, reservations ne déclare que l'exchange où il publie.
  * Chaque consommateur déclare et lie lui-même sa propre queue.
+ *
+ * <p>Les messages sont publiés par {@link OutboxRelay} tels qu'ils ont été écrits
+ * dans l'outbox (JSON), sans conversion supplémentaire.
  */
 @Configuration
 public class MessagingConfig {
@@ -25,12 +26,6 @@ public class MessagingConfig {
     @Bean
     TopicExchange locationEvents() {
         return ExchangeBuilder.topicExchange(EXCHANGE).durable(true).build();
-    }
-
-    /** Messages en JSON, lisibles par n'importe quel consommateur (et dans l'interface RabbitMQ). */
-    @Bean
-    MessageConverter jsonMessageConverter() {
-        return new JacksonJsonMessageConverter();
     }
 
     /**

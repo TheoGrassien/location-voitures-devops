@@ -5,9 +5,10 @@ metadata:
   labels:
     app: notifications
 spec:
-  # 1 seul réplica tant que les notifications sont gardées en mémoire : deux
-  # consommateurs se partageraient les messages de la queue, et chaque pod n'en
-  # afficherait qu'une partie.
+  # Depuis le palier 16, les notifications sont dans MongoDB et l'idempotence tient
+  # entre plusieurs pods (_id = eventId) : le service peut passer à 2 réplicas,
+  # qui se partagent la queue (kubectl scale deployment notifications --replicas=2).
+  # 1 seul par défaut pour ménager la mémoire de Minikube.
   replicas: 1
   selector:
     matchLabels:
@@ -20,11 +21,21 @@ spec:
     spec:
       containers:
         - name: notifications
-          image: tt94/notifications:1.0.0
+          image: tt94/notifications:1.1.0
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8080
           env:
+            # MongoDB (mongodb.yaml), compte "notifications" limité à sa base.
+            # $(NOTIFICATIONS_DB_PASSWORD) est remplacé par Kubernetes par la variable
+            # définie juste avant (mot de passe hexadécimal : rien à échapper dans l'URI).
+            - name: NOTIFICATIONS_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mongodb-credentials
+                  key: notifications-password
+            - name: SPRING_MONGODB_URI
+              value: mongodb://notifications:$(NOTIFICATIONS_DB_PASSWORD)@mongodb:27017/notifications
             - name: SPRING_RABBITMQ_HOST
               value: rabbitmq
             - name: SPRING_RABBITMQ_USERNAME

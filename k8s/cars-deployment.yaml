@@ -5,10 +5,9 @@ metadata:
   labels:
     app: cars
 spec:
-  # 1 seul réplica tant que les données sont en mémoire : avec 2 pods, chacun a sa
-  # propre liste, et reservations pourrait lire une voiture sur un pod puis la
-  # marquer louée sur l'autre. Retour à 2 réplicas avec la base de données (palier 16).
-  replicas: 1
+  # 2 réplicas depuis le palier 16 : les voitures sont dans PostgreSQL, les deux
+  # pods lisent et écrivent les mêmes données (avant, chacun avait sa liste en mémoire).
+  replicas: 2
   selector:
     matchLabels:
       app: cars
@@ -21,10 +20,21 @@ spec:
     spec:
       containers:
         - name: cars
-          image: tt94/cars:1.0.0
+          image: tt94/cars:1.1.0
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8080
+          env:
+            # Base "cars" de l'instance PostgreSQL (postgres.yaml), avec son propre utilisateur
+            - name: SPRING_DATASOURCE_URL
+              value: jdbc:postgresql://postgres:5432/cars
+            - name: SPRING_DATASOURCE_USERNAME
+              value: cars
+            - name: SPRING_DATASOURCE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: cars-password
           resources:
             requests:
               cpu: 100m

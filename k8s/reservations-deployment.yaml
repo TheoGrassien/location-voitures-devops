@@ -5,8 +5,10 @@ metadata:
   labels:
     app: reservations
 spec:
-  # 1 seul réplica tant que les données sont en mémoire (voir cars-deployment.yaml)
-  replicas: 1
+  # 2 réplicas depuis le palier 16 : réservations et outbox dans PostgreSQL.
+  # Deux réservations simultanées de la même voiture, une sur chaque pod, ne
+  # peuvent pas réussir toutes les deux (verrou en base, voir CarLocks).
+  replicas: 2
   selector:
     matchLabels:
       app: reservations
@@ -18,7 +20,7 @@ spec:
     spec:
       containers:
         - name: reservations
-          image: tt94/reservations:1.1.0
+          image: tt94/reservations:1.2.0
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8080
@@ -27,7 +29,18 @@ spec:
             # Envoy, qui applique les règles Istio (gateway.yaml)
             - name: CARS_URL
               value: http://cars:8080
-            # RabbitMQ, où sont publiés les événements reservation.created / cancelled
+            # Base "reservations" de l'instance PostgreSQL (postgres.yaml) : réservations,
+            # verrous des voitures et outbox des événements
+            - name: SPRING_DATASOURCE_URL
+              value: jdbc:postgresql://postgres:5432/reservations
+            - name: SPRING_DATASOURCE_USERNAME
+              value: reservations
+            - name: SPRING_DATASOURCE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: reservations-password
+            # RabbitMQ, où le relais de l'outbox publie reservation.created / cancelled
             - name: SPRING_RABBITMQ_HOST
               value: rabbitmq
             - name: SPRING_RABBITMQ_USERNAME

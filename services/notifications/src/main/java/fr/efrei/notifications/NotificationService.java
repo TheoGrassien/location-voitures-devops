@@ -1,48 +1,58 @@
 package fr.efrei.notifications;
 
+import static org.springframework.data.mongodb.core.query.Criteria.where;
+import static org.springframework.data.mongodb.core.query.Query.query;
+
 import java.time.Clock;
 import java.time.Instant;
-import java.time.format.DateTimeFormatter;
-import java.util.Comparator;
 import java.util.List;
-import java.util.Map;
-import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.amqp.AmqpRejectAndDontRequeueException;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.data.domain.Sort;
+import org.springframework.data.mongodb.core.MongoTemplate;
+import org.springframework.data.mongodb.core.query.Query;
+import org.springframework.data.mongodb.core.query.Update;
 import org.springframework.stereotype.Service;
 
 /**
- * Transforme les événements de réservation en messages pour les clients.
- * L'envoi (e-mail, SMS...) est simulé : le message est journalisé et conservé
- * en mémoire, consultable via GET /api/notifications.
+ * Transforme les événements de réservation en messages pour les clients et tient à
+ * jour la projection des réservations, le tout dans MongoDB. L'envoi (e-mail,
+ * SMS...) est simulé : le message est journalisé et consultable via l'API.
  */
 @Service
 public class NotificationService {
 
     private static final Logger log = LoggerFactory.getLogger(NotificationService.class);
-    private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("dd/MM/yyyy");
     private static final int SUPPORTED_VERSION = 1;
 
-    /** Notifications envoyées, indexées par l'identifiant de l'événement d'origine. */
-    private final Map<UUID, Notification> sent = new ConcurrentHashMap<>();
+    private final MongoTemplate mongo;
     private final Clock clock;
 
-    public NotificationService(Clock clock) {
+    public NotificationService(MongoTemplate mongo, Clock clock) {
+        this.mongo = mongo;
         this.clock = clock;
     }
 
     /**
-     * Traite un événement. Idempotent : RabbitMQ garantit « au moins une » livraison,
-     * un même événement peut donc arriver deux fois (consommateur arrêté avant
-     * l'acquittement...). Le second exemplaire est reconnu à son eventId et ignoré.
+     * Traite un événement. Idempotent : RabbitMQ (et le relais de l'outbox côté
+     * reservations) garantissent une livraison « au moins une fois », un même
+     * événement peut donc arriver deux fois. Les deux écritures le supportent :
+     * <ol>
+     *   <li>la projection est mise à jour par un upsert qui donne le même résultat
+     *       si on le rejoue ;</li>
+     *   <li>la notification a pour {@code _id} l'eventId : le second exemplaire est
+     *       refusé par MongoDB et ignoré.</li>
+     * </ol>
+     * Dans cet ordre, un arrêt entre les deux étapes est rattrapé par la nouvelle
+     * livraison du message (non acquitté).
      *
      * @return la notification envoyée, ou celle déjà envoyée pour un doublon
      * @throws AmqpRejectAndDontRequeueException pour un événement qu'aucune nouvelle
-     *         tentative ne pourra traiter (type ou version inconnus) : il part
-     *         directement en dead-letter queue
+     *         tentative ne pourra traiter (incomplet, type ou version inconnus) : il
+     *         part directement en dead-letter queue
      */
     public Notification handle(ReservationEvent event) {
         if (event == null || event.eventId() == null || event.data() == null) {
@@ -52,43 +62,58 @@ public class NotificationService {
             throw new AmqpRejectAndDontRequeueException("Version " + event.eventVersion()
                     + " de " + event.eventType() + " non prise en charge");
         }
-        Notification already = sent.get(event.eventId());
-        if (already != null) {
-            log.info("Événement {} déjà traité (eventId={}) : doublon ignoré",
-                    event.eventType(), event.eventId());
-            return already;
-        }
+        String message = NotificationMessages.messageFor(event);
+
+        updateProjection(event);
 
         Notification notification = new Notification(event.eventId(), event.eventType(),
-                event.data().reservationId(), event.data().customerName(), messageFor(event),
+                event.data().reservationId(), event.data().customerName(), message,
                 Instant.now(clock));
-        Notification previous = sent.putIfAbsent(event.eventId(), notification);
-        if (previous != null) {
-            return previous;
+        try {
+            mongo.insert(notification);
+        } catch (DuplicateKeyException alreadySent) {
+            log.info("Événement {} déjà traité (eventId={}) : doublon ignoré",
+                    event.eventType(), event.eventId());
+            return mongo.findById(event.eventId(), Notification.class);
         }
         log.info("Notification envoyée à {} : {}", notification.recipient(), notification.message());
         return notification;
     }
 
-    /** Notifications envoyées, la plus récente en premier. */
-    public List<Notification> findAll() {
-        return sent.values().stream()
-                .sorted(Comparator.comparing(Notification::sentAt).reversed())
-                .toList();
+    /**
+     * Met à jour la réservation dans la projection, en la créant si besoin (upsert).
+     * Une réservation annulée le reste : si reservation.cancelled arrive avant
+     * reservation.created (nouvelle tentative de livraison...), created ne remet pas
+     * le statut à CONFIRMED, car il ne fixe le statut qu'à la création du document.
+     */
+    private void updateProjection(ReservationEvent event) {
+        ReservationEvent.Data r = event.data();
+        Update update = new Update()
+                .set("customerName", r.customerName())
+                .set("carLabel", r.carLabel())
+                .set("startDate", r.startDate())
+                .set("endDate", r.endDate())
+                .set("totalPrice", r.totalPrice())
+                .set("updatedAt", Instant.now(clock));
+        if (ReservationEvent.CANCELLED.equals(event.eventType())) {
+            update.set("status", "CANCELLED");
+        } else {
+            update.setOnInsert("status", r.status());
+        }
+        mongo.upsert(query(where("_id").is(r.reservationId())), update, ReservationView.class);
     }
 
-    private static String messageFor(ReservationEvent event) {
-        ReservationEvent.Data r = event.data();
-        return switch (event.eventType()) {
-            case ReservationEvent.CREATED -> "Bonjour %s, votre réservation n°%d est confirmée : %s du %s au %s (%d jours), %s €."
-                    .formatted(r.customerName(), r.reservationId(), r.carLabel(),
-                            DATE.format(r.startDate()), DATE.format(r.endDate()), r.days(),
-                            r.totalPrice().toPlainString().replace('.', ','));
-            case ReservationEvent.CANCELLED -> "Bonjour %s, votre réservation n°%d (%s du %s au %s) est annulée."
-                    .formatted(r.customerName(), r.reservationId(), r.carLabel(),
-                            DATE.format(r.startDate()), DATE.format(r.endDate()));
-            default -> throw new AmqpRejectAndDontRequeueException(
-                    "Type d'événement inconnu : " + event.eventType());
-        };
+    /** Notifications envoyées, la plus récente en premier. */
+    public List<Notification> findAll() {
+        return mongo.find(new Query().with(Sort.by(Sort.Direction.DESC, "sentAt")),
+                Notification.class);
+    }
+
+    /** Réservations de la projection, éventuellement filtrées sur le nom du client. */
+    public List<ReservationView> findReservations(String customerName) {
+        Query query = customerName == null
+                ? new Query()
+                : query(where("customerName").is(customerName));
+        return mongo.find(query.with(Sort.by(Sort.Direction.DESC, "_id")), ReservationView.class);
     }
 }

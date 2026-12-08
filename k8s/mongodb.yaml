@@ -1,0 +1,111 @@
+# Base MongoDB (palier 16) du service notifications : la projection des
+# réservations (collection reservation_views) et les notifications envoyées.
+#
+# Base NoSQL distincte de PostgreSQL : notifications ne garde qu'une partie des
+# champs des événements (projection), sous forme de documents.
+#
+# Mots de passe lus dans le Secret mongodb-credentials, créé à la main (voir
+# README). Le compte "notifications" n'a que le droit readWrite sur la base
+# notifications ; le compte administrateur n'est utilisé que par MongoDB lui-même.
+apiVersion: v1
+kind: Service
+metadata:
+  name: mongodb
+  labels:
+    app: mongodb
+spec:
+  type: ClusterIP
+  selector:
+    app: mongodb
+  ports:
+    - name: tcp-mongodb
+      port: 27017
+      targetPort: 27017
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mongodb-init
+data:
+  # Exécuté par l'image officielle au premier démarrage, avec le compte administrateur
+  01-utilisateur-notifications.js: |
+    db.getSiblingDB("notifications").createUser({
+      user: "notifications",
+      pwd: process.env.NOTIFICATIONS_DB_PASSWORD,
+      roles: [{ role: "readWrite", db: "notifications" }]
+    });
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mongodb
+  labels:
+    app: mongodb
+spec:
+  serviceName: mongodb
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mongodb
+  template:
+    metadata:
+      labels:
+        app: mongodb
+        version: v1
+    spec:
+      containers:
+        - name: mongodb
+          image: mongo:8.0
+          imagePullPolicy: IfNotPresent
+          # Cache limité à 256 Mo : par défaut MongoDB en prend la moitié de la
+          # mémoire de la machine, sans tenir compte de la limite du conteneur
+          args: ["--wiredTigerCacheSizeGB", "0.25"]
+          ports:
+            - containerPort: 27017
+          env:
+            - name: MONGO_INITDB_ROOT_USERNAME
+              value: admin
+            - name: MONGO_INITDB_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mongodb-credentials
+                  key: root-password
+            - name: NOTIFICATIONS_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mongodb-credentials
+                  key: notifications-password
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 512Mi
+          readinessProbe:
+            tcpSocket:
+              port: 27017
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket:
+              port: 27017
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          volumeMounts:
+            - name: data
+              mountPath: /data/db
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+              readOnly: true
+      volumes:
+        - name: init
+          configMap:
+            name: mongodb-init
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
