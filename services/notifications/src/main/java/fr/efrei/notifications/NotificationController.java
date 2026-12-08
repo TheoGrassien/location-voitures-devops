@@ -4,6 +4,7 @@ import java.util.List;
 
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 @RestController
@@ -20,5 +21,14 @@ public class NotificationController {
     @GetMapping
     public List<Notification> list() {
         return notifications.findAll();
+    }
+
+    /**
+     * Projection des réservations connue de notifications (sans appel à reservations),
+     * éventuellement pour un seul client : ?customer=Alice Martin.
+     */
+    @GetMapping("/reservations")
+    public List<ReservationView> reservations(@RequestParam(required = false) String customer) {
+        return notifications.findReservations(customer);
     }
 }

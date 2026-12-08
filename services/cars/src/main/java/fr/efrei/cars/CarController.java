@@ -5,6 +5,8 @@ import java.util.List;
 
 import jakarta.validation.Valid;
 
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.data.relational.core.conversion.DbActionExecutionException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -30,11 +32,9 @@ public class CarController {
     /** Liste les voitures, éventuellement filtrées sur la disponibilité (?available=true). */
     @GetMapping
     public List<Car> list(@RequestParam(required = false) Boolean available) {
-        List<Car> cars = repository.findAll();
-        if (available == null) {
-            return cars;
-        }
-        return cars.stream().filter(car -> car.available() == available).toList();
+        return available == null
+                ? repository.findAllByOrderById()
+                : repository.findByAvailableOrderById(available);
     }
 
     @GetMapping("/{id}")
@@ -44,11 +44,21 @@ public class CarController {
 
     @PostMapping
     public ResponseEntity<Car> create(@Valid @RequestBody CarRequests.CreateCar request) {
-        if (repository.findByLicensePlate(request.licensePlate()).isPresent()) {
-            throw new ResponseStatusException(HttpStatus.CONFLICT,
-                    "Une voiture avec l'immatriculation " + request.licensePlate() + " existe déjà");
+        Car car = request.toCar();
+        if (repository.findByLicensePlate(car.licensePlate()).isPresent()) {
+            throw duplicatePlate(car);
         }
-        Car created = repository.save(request.toCar());
+        Car created;
+        try {
+            created = repository.save(car);
+        } catch (DbActionExecutionException e) {
+            // Création simultanée de la même immatriculation : la contrainte d'unicité
+            // de la table a refusé la seconde, après la vérification ci-dessus.
+            if (e.getCause() instanceof DuplicateKeyException) {
+                throw duplicatePlate(car);
+            }
+            throw e;
+        }
         return ResponseEntity.created(URI.create("/api/cars/" + created.id())).body(created);
     }
 
@@ -58,6 +68,11 @@ public class CarController {
             @Valid @RequestBody CarRequests.UpdateAvailability request) {
         Car car = findOr404(id);
         return repository.save(car.withAvailable(request.available()));
+    }
+
+    private static ResponseStatusException duplicatePlate(Car car) {
+        return new ResponseStatusException(HttpStatus.CONFLICT,
+                "Une voiture avec l'immatriculation " + car.licensePlate() + " existe déjà");
     }
 
     private Car findOr404(Long id) {

@@ -5,10 +5,19 @@ metadata:
   labels:
     app: cars
 spec:
-  # 1 seul réplica tant que les données sont en mémoire : avec 2 pods, chacun a sa
-  # propre liste, et reservations pourrait lire une voiture sur un pod puis la
-  # marquer louée sur l'autre. Retour à 2 réplicas avec la base de données (palier 16).
+  # Depuis le palier 16, les voitures sont dans PostgreSQL : plusieurs pods lisent et
+  # écrivent les mêmes données (avant, chacun avait sa liste en mémoire), le service
+  # peut donc passer à 2 réplicas (kubectl scale deployment cars --replicas=2).
+  # 1 seul par défaut : avec Istio, 3 services Java et 3 bases, les 4,5 Go de
+  # Minikube saturent si tout démarre en double.
   replicas: 1
+  # Mise à jour pod par pod : l'ancien pod est arrêté avant que le nouveau démarre,
+  # pour ne jamais avoir les deux versions en mémoire en même temps sur Minikube.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       app: cars
@@ -21,25 +30,51 @@ spec:
     spec:
       containers:
         - name: cars
-          image: tt94/cars:1.0.0
+          image: tt94/cars:1.1.0
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8080
+          env:
+            # Démarrage moins gourmand en CPU (mesuré : 2 à 2,6 fois moins de CPU pour
+            # démarrer cars) : compilation JIT simple (C1) et ramasse-miettes série.
+            # Moins d'optimisations à l'exécution, sans effet au trafic de ce projet.
+            - name: JAVA_TOOL_OPTIONS
+              value: "-XX:TieredStopAtLevel=1 -XX:+UseSerialGC"
+            # Base "cars" de l'instance PostgreSQL (postgres.yaml), avec son propre utilisateur
+            - name: SPRING_DATASOURCE_URL
+              value: jdbc:postgresql://postgres:5432/cars
+            - name: SPRING_DATASOURCE_USERNAME
+              value: cars
+            - name: SPRING_DATASOURCE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: cars-password
           resources:
             requests:
               cpu: 100m
               memory: 256Mi
             limits:
               memory: 512Mi
+          # Jusqu'à 5 minutes pour démarrer (60 × 5 s) avant que la liveness ne s'applique :
+          # sur une machine chargée, Spring Boot peut dépasser la minute, et la liveness
+          # tuerait le pod avant la fin de son démarrage, qui recommencerait en boucle.
+          startupProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8080
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 60
           readinessProbe:
             httpGet:
               path: /actuator/health/readiness
               port: 8080
-            initialDelaySeconds: 10
             periodSeconds: 5
+            timeoutSeconds: 5
           livenessProbe:
             httpGet:
               path: /actuator/health/liveness
               port: 8080
-            initialDelaySeconds: 30
             periodSeconds: 10
+            timeoutSeconds: 5

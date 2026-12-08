@@ -5,10 +5,18 @@ metadata:
   labels:
     app: notifications
 spec:
-  # 1 seul réplica tant que les notifications sont gardées en mémoire : deux
-  # consommateurs se partageraient les messages de la queue, et chaque pod n'en
-  # afficherait qu'une partie.
+  # Depuis le palier 16, les notifications sont dans MongoDB et l'idempotence tient
+  # entre plusieurs pods (_id = eventId) : le service peut passer à 2 réplicas,
+  # qui se partagent la queue (kubectl scale deployment notifications --replicas=2).
+  # 1 seul par défaut pour ménager la mémoire de Minikube.
   replicas: 1
+  # Mise à jour pod par pod : l'ancien pod est arrêté avant que le nouveau démarre,
+  # pour ne jamais avoir les deux versions en mémoire en même temps sur Minikube.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       app: notifications
@@ -20,11 +28,26 @@ spec:
     spec:
       containers:
         - name: notifications
-          image: tt94/notifications:1.0.0
+          image: tt94/notifications:1.1.0
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8080
           env:
+            # Démarrage moins gourmand en CPU (mesuré : 2 à 2,6 fois moins de CPU pour
+            # démarrer cars) : compilation JIT simple (C1) et ramasse-miettes série.
+            # Moins d'optimisations à l'exécution, sans effet au trafic de ce projet.
+            - name: JAVA_TOOL_OPTIONS
+              value: "-XX:TieredStopAtLevel=1 -XX:+UseSerialGC"
+            # MongoDB (mongodb.yaml), compte "notifications" limité à sa base.
+            # $(NOTIFICATIONS_DB_PASSWORD) est remplacé par Kubernetes par la variable
+            # définie juste avant (mot de passe hexadécimal : rien à échapper dans l'URI).
+            - name: NOTIFICATIONS_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: mongodb-credentials
+                  key: notifications-password
+            - name: SPRING_MONGODB_URI
+              value: mongodb://notifications:$(NOTIFICATIONS_DB_PASSWORD)@mongodb:27017/notifications
             - name: SPRING_RABBITMQ_HOST
               value: rabbitmq
             - name: SPRING_RABBITMQ_USERNAME
@@ -43,15 +66,25 @@ spec:
               memory: 256Mi
             limits:
               memory: 512Mi
+          # Jusqu'à 5 minutes pour démarrer (60 × 5 s) avant que la liveness ne s'applique :
+          # sur une machine chargée, Spring Boot peut dépasser la minute, et la liveness
+          # tuerait le pod avant la fin de son démarrage, qui recommencerait en boucle.
+          startupProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8080
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 60
           readinessProbe:
             httpGet:
               path: /actuator/health/readiness
               port: 8080
-            initialDelaySeconds: 10
             periodSeconds: 5
+            timeoutSeconds: 5
           livenessProbe:
             httpGet:
               path: /actuator/health/liveness
               port: 8080
-            initialDelaySeconds: 30
             periodSeconds: 10
+            timeoutSeconds: 5

@@ -5,8 +5,19 @@ metadata:
   labels:
     app: reservations
 spec:
-  # 1 seul réplica tant que les données sont en mémoire (voir cars-deployment.yaml)
+  # Depuis le palier 16, réservations et outbox sont dans PostgreSQL : le service peut
+  # passer à 2 réplicas (kubectl scale deployment reservations --replicas=2). Deux
+  # réservations simultanées de la même voiture, une sur chaque pod, ne peuvent pas
+  # réussir toutes les deux (verrou en base, voir CarLocks).
+  # 1 seul par défaut, pour ménager la mémoire de Minikube (voir cars-deployment.yaml).
   replicas: 1
+  # Mise à jour pod par pod : l'ancien pod est arrêté avant que le nouveau démarre,
+  # pour ne jamais avoir les deux versions en mémoire en même temps sur Minikube.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       app: reservations
@@ -18,16 +29,32 @@ spec:
     spec:
       containers:
         - name: reservations
-          image: tt94/reservations:1.1.0
+          image: tt94/reservations:1.2.0
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8080
           env:
+            # Démarrage moins gourmand en CPU (mesuré : 2 à 2,6 fois moins de CPU pour
+            # démarrer cars) : compilation JIT simple (C1) et ramasse-miettes série.
+            # Moins d'optimisations à l'exécution, sans effet au trafic de ce projet.
+            - name: JAVA_TOOL_OPTIONS
+              value: "-XX:TieredStopAtLevel=1 -XX:+UseSerialGC"
             # Nom DNS du Service cars dans le cluster : l'appel passe par le proxy
             # Envoy, qui applique les règles Istio (gateway.yaml)
             - name: CARS_URL
               value: http://cars:8080
-            # RabbitMQ, où sont publiés les événements reservation.created / cancelled
+            # Base "reservations" de l'instance PostgreSQL (postgres.yaml) : réservations,
+            # verrous des voitures et outbox des événements
+            - name: SPRING_DATASOURCE_URL
+              value: jdbc:postgresql://postgres:5432/reservations
+            - name: SPRING_DATASOURCE_USERNAME
+              value: reservations
+            - name: SPRING_DATASOURCE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: reservations-password
+            # RabbitMQ, où le relais de l'outbox publie reservation.created / cancelled
             - name: SPRING_RABBITMQ_HOST
               value: rabbitmq
             - name: SPRING_RABBITMQ_USERNAME
@@ -46,15 +73,25 @@ spec:
               memory: 256Mi
             limits:
               memory: 512Mi
+          # Jusqu'à 5 minutes pour démarrer (60 × 5 s) avant que la liveness ne s'applique :
+          # sur une machine chargée, Spring Boot peut dépasser la minute, et la liveness
+          # tuerait le pod avant la fin de son démarrage, qui recommencerait en boucle.
+          startupProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8080
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 60
           readinessProbe:
             httpGet:
               path: /actuator/health/readiness
               port: 8080
-            initialDelaySeconds: 10
             periodSeconds: 5
+            timeoutSeconds: 5
           livenessProbe:
             httpGet:
               path: /actuator/health/liveness
               port: 8080
-            initialDelaySeconds: 30
             periodSeconds: 10
+            timeoutSeconds: 5

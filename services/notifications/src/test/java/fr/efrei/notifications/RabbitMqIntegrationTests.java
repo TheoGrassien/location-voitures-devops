@@ -14,22 +14,33 @@ import org.springframework.amqp.core.Message;
 import org.springframework.amqp.core.MessageBuilder;
 import org.springframework.amqp.core.MessageProperties;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
-import org.springframework.amqp.rabbit.junit.RabbitAvailable;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
 import org.springframework.test.annotation.DirtiesContext;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.mongodb.MongoDBContainer;
+import org.testcontainers.rabbitmq.RabbitMQContainer;
 
 /**
- * Parcours complet avec un vrai RabbitMQ sur localhost:5672 (guest/guest).
- * Ignoré automatiquement si aucun broker ne tourne ; pour le lancer :
- * {@code docker run -d -p 5672:5672 rabbitmq:4}.
+ * Parcours complet avec un vrai RabbitMQ et un vrai MongoDB, lancés dans Docker
+ * (Testcontainers). Ignoré si Docker est absent.
  */
-@RabbitAvailable
+@Testcontainers(disabledWithoutDocker = true)
 @SpringBootTest(properties = {
         "spring.rabbitmq.listener.simple.retry.initial-interval=100ms",
         "spring.rabbitmq.listener.simple.retry.multiplier=1"})
 @DirtiesContext
 class RabbitMqIntegrationTests {
+
+    @Container
+    @ServiceConnection
+    static RabbitMQContainer rabbitmq = new RabbitMQContainer("rabbitmq:4.1-alpine");
+
+    @Container
+    @ServiceConnection
+    static MongoDBContainer mongodb = new MongoDBContainer("mongo:8.0");
 
     @Autowired
     private RabbitTemplate rabbit;

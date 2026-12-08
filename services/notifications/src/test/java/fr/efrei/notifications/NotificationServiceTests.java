@@ -1,47 +1,84 @@
 package fr.efrei.notifications;
 
+import static fr.efrei.notifications.NotificationMessagesTests.event;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.math.BigDecimal;
 import java.time.Clock;
 import java.time.Instant;
-import java.time.LocalDate;
 import java.time.ZoneOffset;
-import java.util.UUID;
 
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.amqp.AmqpRejectAndDontRequeueException;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.data.mongodb.test.autoconfigure.DataMongoTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.testcontainers.service.connection.ServiceConnection;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
+import org.springframework.data.mongodb.core.MongoTemplate;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.mongodb.MongoDBContainer;
 
+/**
+ * Notifications et projection sur un vrai MongoDB lancé dans Docker
+ * (Testcontainers). Ignoré si Docker est absent.
+ */
+@Testcontainers(disabledWithoutDocker = true)
+@DataMongoTest
+@Import({NotificationService.class, NotificationServiceTests.FixedClock.class})
 class NotificationServiceTests {
 
-    private final NotificationService service = new NotificationService(
-            Clock.fixed(Instant.parse("2026-12-01T10:00:00Z"), ZoneOffset.UTC));
+    @Container
+    @ServiceConnection
+    static MongoDBContainer mongodb = new MongoDBContainer("mongo:8.0");
 
-    private static ReservationEvent event(String type, int version) {
-        return new ReservationEvent(UUID.randomUUID(), type, version, Instant.now(),
-                new ReservationEvent.Data(1L, 1L, "Renault Clio (AA-123-AA)", "Alice Martin",
-                        LocalDate.of(2027, 1, 10), LocalDate.of(2027, 1, 13), 3,
-                        new BigDecimal("119.70"), "CONFIRMED"));
+    @TestConfiguration
+    static class FixedClock {
+        @Bean
+        Clock clock() {
+            return Clock.fixed(Instant.parse("2026-12-01T10:00:00Z"), ZoneOffset.UTC);
+        }
+    }
+
+    @Autowired
+    private NotificationService service;
+
+    @Autowired
+    private MongoTemplate mongo;
+
+    @BeforeEach
+    void emptyCollections() {
+        mongo.dropCollection(Notification.class);
+        mongo.dropCollection(ReservationView.class);
     }
 
     @Test
-    void confirmsAReservation() {
+    void storesTheNotificationAndTheProjection() {
         Notification notification = service.handle(event(ReservationEvent.CREATED, 1));
 
         assertThat(notification.recipient()).isEqualTo("Alice Martin");
-        assertThat(notification.message()).isEqualTo(
-                "Bonjour Alice Martin, votre réservation n°1 est confirmée : Renault Clio "
-                        + "(AA-123-AA) du 10/01/2027 au 13/01/2027 (3 jours), 119,70 €.");
-        assertThat(service.findAll()).hasSize(1);
+        assertThat(service.findAll()).containsExactly(notification);
+
+        assertThat(service.findReservations("Alice Martin")).singleElement().satisfies(view -> {
+            assertThat(view.reservationId()).isEqualTo(1L);
+            assertThat(view.carLabel()).isEqualTo("Renault Clio (AA-123-AA)");
+            assertThat(view.totalPrice()).isEqualByComparingTo(new BigDecimal("119.70"));
+            assertThat(view.status()).isEqualTo("CONFIRMED");
+        });
+        assertThat(service.findReservations("Bob Durand")).isEmpty();
     }
 
     @Test
-    void announcesACancellation() {
-        Notification notification = service.handle(event(ReservationEvent.CANCELLED, 1));
+    void theProjectionKeepsOnlyTheFieldsNotificationsNeeds() {
+        service.handle(event(ReservationEvent.CREATED, 1));
 
-        assertThat(notification.message()).isEqualTo("Bonjour Alice Martin, votre réservation "
-                + "n°1 (Renault Clio (AA-123-AA) du 10/01/2027 au 13/01/2027) est annulée.");
+        var stored = mongo.getCollection("reservation_views").find().first();
+        assertThat(stored.keySet()).containsExactlyInAnyOrder("_id", "customerName", "carLabel",
+                "startDate", "endDate", "totalPrice", "status", "updatedAt");
     }
 
     @Test
@@ -51,8 +88,28 @@ class NotificationServiceTests {
         Notification first = service.handle(event);
         Notification second = service.handle(event);
 
-        assertThat(second).isSameAs(first);
+        assertThat(second).isEqualTo(first);
         assertThat(service.findAll()).hasSize(1);
+        assertThat(service.findReservations(null)).hasSize(1);
+    }
+
+    @Test
+    void aCancellationUpdatesTheProjection() {
+        service.handle(event(ReservationEvent.CREATED, 1));
+        service.handle(event(ReservationEvent.CANCELLED, 1));
+
+        assertThat(service.findAll()).hasSize(2);
+        assertThat(service.findReservations(null)).singleElement()
+                .extracting(ReservationView::status).isEqualTo("CANCELLED");
+    }
+
+    @Test
+    void aLateCreatedEventDoesNotReopenACancelledReservation() {
+        service.handle(event(ReservationEvent.CANCELLED, 1));
+        service.handle(event(ReservationEvent.CREATED, 1));
+
+        assertThat(service.findReservations(null)).singleElement()
+                .extracting(ReservationView::status).isEqualTo("CANCELLED");
     }
 
     @Test
@@ -62,5 +119,6 @@ class NotificationServiceTests {
         assertThatThrownBy(() -> service.handle(event(ReservationEvent.CREATED, 2)))
                 .isInstanceOf(AmqpRejectAndDontRequeueException.class);
         assertThat(service.findAll()).isEmpty();
+        assertThat(service.findReservations(null)).isEmpty();
     }
 }

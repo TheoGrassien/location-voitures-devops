@@ -106,10 +106,13 @@ spec:
         perTryTimeout: 2s
         retryOn: connect-failure,refused-stream,reset,503
 ---
-# Politique de trafic vers les pods cars, pour la gateway comme pour reservations.
-# Pas d'éjection des pods en erreur (outlierDetection) tant qu'il n'y a qu'un
-# réplica : Istio éjecterait l'unique pod et couperait le service 30 s. Elle sera
-# ajoutée au palier 16, avec le retour à 2 réplicas.
+# Politique de trafic vers les pods cars, pour la gateway comme pour reservations :
+# chaque requête va au pod qui en traite le moins (LEAST_REQUEST), et un pod qui
+# renvoie 5 erreurs 5xx d'affilée est écarté 30 s (outlierDetection), le temps
+# qu'il se rétablisse. Au plus la moitié des pods peut être écartée : avec 2
+# réplicas (kubectl scale), il en reste toujours un. Avec 1 seul réplica (défaut),
+# Envoy peut tout de même écarter l'unique pod : cars reste alors injoignable
+# jusqu'à 30 s après 5 erreurs d'affilée (par exemple pendant une coupure de PostgreSQL).
 apiVersion: networking.istio.io/v1
 kind: DestinationRule
 metadata:
@@ -119,3 +122,8 @@ spec:
   trafficPolicy:
     loadBalancer:
       simple: LEAST_REQUEST
+    outlierDetection:
+      consecutive5xxErrors: 5
+      interval: 10s
+      baseEjectionTime: 30s
+      maxEjectionPercent: 50

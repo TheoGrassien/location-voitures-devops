@@ -11,7 +11,7 @@ Remise le 7 février sur Moodle : code sur GitHub et mini rapport (explications,
 | 12/20 | Gateway Istio : point d'entrée unique, routage `/api/cars` vers `cars` | fait, testé sur Minikube |
 | 14/20 | Service `reservations`, qui appelle `cars` en REST à travers le service mesh | fait, testé sur Minikube |
 | 15/20 | Service `notifications`, relié à `reservations` par des événements RabbitMQ (`reservation.created`, `reservation.cancelled`) | fait, testé sur Minikube |
-| 16/20 | Base de données (MySQL ou PostgreSQL), et/ou accès à un système de fichiers | à faire |
+| 16/20 | Bases de données : PostgreSQL pour `cars` et `reservations` (une base par service, pattern *outbox*), MongoDB pour la projection de `notifications` | fait, testé sur Minikube |
 | 18/20 | Sécurité du cluster : RBAC Kubernetes, mTLS via le service mesh, sécurité du registre d'images | à faire |
 | 20/20 | Déploiement dans un cloud et/ou cluster sécurisé | à faire |
 | Rendu | Mini rapport avec captures d'écran, rédigé à part et déposé en PDF sur Moodle | en cours, complété à chaque palier |
@@ -19,20 +19,38 @@ Remise le 7 février sur Moodle : code sur GitHub et mini rapport (explications,
 ## Architecture
 
 ```
-client ─▶ istio-ingressgateway ─┬─ /api/cars ───────────▶ cars
-          (istio-system)        ├─ /api/reservations ───▶ reservations ──REST──▶ cars
-                                │                              │
-                                │                   événements │ AMQP
-                                │                              ▼
-                                │                          RabbitMQ  (exchange location.events)
-                                │                              │
-                                └─ /api/notifications ──▶ notifications
+client ─▶ istio-ingressgateway ─┬─ /api/cars ───────────▶ cars ───────────▶ PostgreSQL (base cars)
+          (istio-system)        │                           ▲
+                                │                           │ REST
+                                ├─ /api/reservations ───▶ reservations ───▶ PostgreSQL (base reservations
+                                │                           │                + table outbox_event)
+                                │                           │ relais de l'outbox (AMQP)
+                                │                           ▼
+                                │                       RabbitMQ  (exchange location.events)
+                                │                           │
+                                └─ /api/notifications ──▶ notifications ──▶ MongoDB (projection)
 ```
 
-Trois microservices en Java 21 / Spring Boot 4, données en mémoire pour l'instant, et un broker RabbitMQ. Chaque pod contient l'application et un proxy Envoy injecté par Istio.
+Trois microservices en Java 21 / Spring Boot 4, un broker RabbitMQ, une instance PostgreSQL (deux bases séparées) et une base MongoDB. Chaque pod contient l'application et un proxy Envoy injecté par Istio.
 
 - **Synchrone (REST)** : `reservations` a besoin d'une réponse de `cars` (la voiture est-elle libre ?) avant de répondre au client.
 - **Asynchrone (événements)** : `reservations` annonce ce qui s'est passé sans attendre personne ; `notifications` réagit quand il peut. Si `notifications` est arrêté, les réservations continuent de fonctionner et les événements l'attendent dans sa queue.
+- **Une base par service** : aucun service ne lit les tables d'un autre. `cars` et `reservations` partagent l'instance PostgreSQL pour économiser la mémoire de Minikube, mais chacun a sa base et son utilisateur, sans droit sur l'autre base.
+
+## Les bases de données (palier 16)
+
+| Service | Base | Contenu | Accès |
+|---|---|---|---|
+| `cars` | PostgreSQL, base `cars` | table `car` | Spring Data JDBC |
+| `reservations` | PostgreSQL, base `reservations` | tables `reservation`, `active_car_reservation` (verrou), `outbox_event` | Spring Data JDBC, `JdbcClient` |
+| `notifications` | MongoDB, base `notifications` | collections `reservation_views` (projection) et `notifications` | `MongoTemplate` (Spring Data MongoDB) |
+
+- **Schéma versionné par Flyway** : chaque service crée ses tables au démarrage à partir de `src/main/resources/db/migration` (`V1__...sql`, `V2__...sql`). Les voitures de départ sont insérées par une migration.
+- **En mémoire d'abord, sans Kubernetes** : sans configuration, `cars` et `reservations` démarrent sur une base H2 en mémoire. Le SQL des migrations est compatible H2 et PostgreSQL. Dans Kubernetes, les variables `SPRING_DATASOURCE_*` les branchent sur PostgreSQL.
+- **Pattern outbox** (corrige la limite de double écriture du palier 15) : la réservation et son événement sont enregistrés dans la même transaction, l'événement dans la table `outbox_event`. Un relais publie ensuite les événements en attente toutes les secondes, et ne les marque publiés qu'après la confirmation de RabbitMQ. Si RabbitMQ est en panne, la réservation réussit et l'événement part à son retour : rien n'est perdu.
+- **Pas de double location avec 2 réplicas** : la table `active_car_reservation` a pour clé primaire l'identifiant de la voiture. Si deux pods `reservations` réservent la même voiture au même instant, PostgreSQL fait attendre le second puis le refuse (409). Testé avec deux réservations simultanées sur un vrai PostgreSQL.
+- **Projection dans MongoDB** : `notifications` ne garde des événements que ce qui lui sert à s'adresser au client (nom, voiture, dates, prix, statut). L'identifiant de la voiture et la durée ne sont pas repris. La projection est mise à jour par chaque événement et se lit sans appeler `reservations` : `GET /api/notifications/reservations?customer=...`.
+- **Idempotence en base** : une notification a pour `_id` l'`eventId` de son événement. MongoDB refuse un second document avec le même `_id`, donc un événement reçu deux fois, même par deux pods différents, ne produit qu'une notification.
 
 ## Le service `cars` (catalogue)
 
@@ -54,18 +72,20 @@ Trois microservices en Java 21 / Spring Boot 4, données en mémoire pour l'inst
 | `POST` | `/api/reservations` | Réserve une voiture (voir ci-dessous) |
 | `POST` | `/api/reservations/{id}/cancel` | Annule : statut `CANCELLED`, la voiture redevient disponible (409 si déjà annulée) |
 
-Création d'une réservation :
+Création d'une réservation, dans une transaction :
 
 1. `GET /api/cars/{id}` sur `cars` : la voiture existe-t-elle, est-elle disponible, quel est son prix ?
 2. Calcul du prix total : prix par jour × nombre de jours (date de fin exclue).
-3. `PATCH /api/cars/{id}` sur `cars` : la voiture passe à `available: false`.
-4. Enregistrement de la réservation (`CONFIRMED`), réponse 201.
+3. Enregistrement de la réservation (`CONFIRMED`) et du verrou de la voiture (refus 409 si elle a déjà une réservation active).
+4. Enregistrement de l'événement `reservation.created` dans l'outbox.
+5. `PATCH /api/cars/{id}` sur `cars` : la voiture passe à `available: false`. En dernier : si `cars` ne répond pas, la transaction est annulée et rien n'est enregistré.
+6. Réponse 201. L'événement part dans RabbitMQ dans la seconde qui suit.
 
 | Cas | Réponse |
 |---|---|
 | Champ manquant, date de début passée, fin pas après le début | 400 |
 | Voiture inconnue de `cars` | 422 |
-| Voiture déjà louée | 409 |
+| Voiture déjà louée (ou réservée au même instant par un autre pod) | 409 |
 | `cars` injoignable ou trop lent (2 s pour se connecter, 5 s pour répondre) | 503, rien n'est enregistré |
 
 Les erreurs sont au format standard *Problem Details* (RFC 9457) : le message est dans le champ `detail`.
@@ -75,7 +95,10 @@ curl -X POST localhost:8080/api/reservations -H 'Content-Type: application/json'
   -d '{"carId":1,"customerName":"Alice Martin","startDate":"2027-01-10","endDate":"2027-01-13"}'
 ```
 
-Limite connue : la disponibilité d'une voiture est un simple booléen. Une voiture réservée est indisponible jusqu'à l'annulation, quelles que soient les dates.
+Limites connues :
+
+- La disponibilité d'une voiture est un simple booléen. Une voiture réservée est indisponible jusqu'à l'annulation, quelles que soient les dates.
+- L'appel `PATCH` à `cars` a lieu pendant la transaction de `reservations`. Si `cars` a bien enregistré le changement mais que la validation de la transaction échoue ensuite (base coupée à cet instant précis), la voiture reste marquée louée sans réservation. Le corriger demanderait une saga avec compensation ; le risque est jugé acceptable ici.
 
 ## Les événements (palier 15)
 
@@ -111,11 +134,12 @@ location.events.dlx (direct) ──────────────▶ notif
 ```
 
 - **Une queue durable par consommateur** : si `notifications` est arrêté, les événements s'y accumulent et sont traités à son retour.
-- **Messages persistants et confirmations de publication** (*publisher confirms*) : `reservations` attend que RabbitMQ ait pris chaque message en charge.
+- **Messages persistants et confirmations de publication** (*publisher confirms*) : le relais de l'outbox attend que RabbitMQ ait pris chaque message en charge avant de le marquer publié.
 - **Acquittement après traitement** et **prefetch borné** (10 messages en cours au plus).
 - **Nouvelles tentatives** : 3, espacées de 1, 2 puis 4 s. Ensuite, le message part dans la **dead-letter queue** (`.dlq`) au lieu d'être perdu ou rejoué sans fin. Un message illisible ou d'une version inconnue y part directement.
-- **Consommateur idempotent** : RabbitMQ livre « au moins une fois », donc un événement peut arriver deux fois. `notifications` reconnaît le doublon à son `eventId` et l'ignore.
-- **Limite connue (double écriture)** : si RabbitMQ est en panne, la réservation réussit quand même, mais l'événement est perdu (erreur dans les logs de `reservations`). Le pattern *outbox*, qui enregistre l'événement dans la même transaction que la réservation, la corrigera avec la base de données.
+- **Consommateur idempotent** : RabbitMQ, comme le relais de l'outbox, livre « au moins une fois », donc un événement peut arriver deux fois. `notifications` reconnaît le doublon à son `eventId` et l'ignore.
+- **Ordre** : le relais publie les événements dans l'ordre où ils ont été écrits, un lot à la fois même avec 2 pods (lignes verrouillées par `SELECT ... FOR UPDATE`). En cas de livraison dans le désordre malgré tout (nouvelle tentative), la projection reste juste : une réservation annulée n'est jamais remise à `CONFIRMED`.
+- ~~Limite de double écriture~~ (palier 15) : corrigée au palier 16 par l'outbox.
 
 ## Le service `notifications`
 
@@ -124,15 +148,20 @@ Consomme les événements de réservation et envoie un message au client. L'envo
 | Méthode | Chemin | Rôle |
 |---|---|---|
 | `GET` | `/api/notifications` | Notifications envoyées, la plus récente en premier |
+| `GET` | `/api/notifications/reservations` | Projection des réservations (`?customer=Alice Martin` pour un seul client) |
 
 Santé des trois services (utilisée par les probes Kubernetes) : `/actuator/health/readiness` et `/actuator/health/liveness`.
 
-## Lancer en local, sans Docker
+## Lancer en local, sans Kubernetes
 
-Un RabbitMQ local (identifiants par défaut `guest`/`guest`, interface sur http://localhost:15672) :
+`cars` et `reservations` utilisent une base H2 en mémoire : rien à installer. Il faut un RabbitMQ (identifiants par défaut `guest`/`guest`, interface sur http://localhost:15672) et un MongoDB pour `notifications` :
 
 ```bash
 docker run -d --name rabbitmq -p 5672:5672 -p 15672:15672 rabbitmq:4.1-management
+```
+
+```bash
+docker run -d --name mongodb -p 27017:27017 mongo:8.0
 ```
 
 Puis, dans trois terminaux :
@@ -154,15 +183,21 @@ SERVER_PORT=8082 ./mvnw spring-boot:run
 
 Puis `curl localhost:8081/api/reservations` et `curl localhost:8082/api/notifications`.
 
-Tests de chaque service : `./mvnw test`. Ceux de `notifications` qui ont besoin d'un vrai RabbitMQ (`RabbitMqIntegrationTests`) sont ignorés si aucun broker ne tourne sur `localhost:5672`.
+Tests de chaque service : `./mvnw test`. Les tests d'API tournent sur H2 ; ceux qui ont besoin d'un vrai PostgreSQL, RabbitMQ ou MongoDB les lancent eux-mêmes dans Docker (Testcontainers) et sont ignorés si Docker ne tourne pas.
+
+| Service | Tests | Dont sur de vrais conteneurs |
+|---|---|---|
+| `cars` | 9 | API complète sur PostgreSQL |
+| `reservations` | 19 | deux réservations simultanées de la même voiture sur PostgreSQL ; outbox publiée dans RabbitMQ |
+| `notifications` | 15 | projection et idempotence sur MongoDB ; parcours RabbitMQ → MongoDB, dead-letter queue |
 
 ## Images Docker
 
 Même Dockerfile en deux étapes pour les trois services (compilation avec le JDK, exécution avec le seul JRE, utilisateur non root).
 
 ```bash
-docker build -t cars:1.0.0 services/cars
-docker run -p 4000:8080 cars:1.0.0
+docker build -t cars:1.1.0 services/cars
+docker run -p 4000:8080 cars:1.1.0
 curl localhost:4000/api/cars
 ```
 
@@ -171,12 +206,12 @@ Publication sur Docker Hub (images amd64 et arm64, pour tourner aussi sur un clu
 ```bash
 docker login
 docker buildx create --name multiarch --driver docker-container   # une seule fois
-docker buildx build --platform linux/amd64,linux/arm64 --builder multiarch -t tt94/cars:1.0.0 --push services/cars
-docker buildx build --platform linux/amd64,linux/arm64 --builder multiarch -t tt94/reservations:1.1.0 --push services/reservations
-docker buildx build --platform linux/amd64,linux/arm64 --builder multiarch -t tt94/notifications:1.0.0 --push services/notifications
+docker buildx build --platform linux/amd64,linux/arm64 --builder multiarch -t tt94/cars:1.1.0 --push services/cars
+docker buildx build --platform linux/amd64,linux/arm64 --builder multiarch -t tt94/reservations:1.2.0 --push services/reservations
+docker buildx build --platform linux/amd64,linux/arm64 --builder multiarch -t tt94/notifications:1.1.0 --push services/notifications
 ```
 
-`reservations` est en 1.1.0 depuis le palier 15 (publication des événements). Changer de tag oblige Kubernetes à télécharger la nouvelle image au lieu de réutiliser l'ancienne, déjà présente dans Minikube.
+Versions du palier 16 : `cars` 1.1.0, `reservations` 1.2.0, `notifications` 1.1.0 (bases de données). Changer de tag oblige Kubernetes à télécharger la nouvelle image au lieu de réutiliser l'ancienne, déjà présente dans Minikube.
 
 Images publiques : `https://hub.docker.com/r/tt94/cars`, `https://hub.docker.com/r/tt94/reservations`, `https://hub.docker.com/r/tt94/notifications`
 
@@ -187,18 +222,29 @@ Les services ne sont pas exposés directement (Services `ClusterIP`) : tout le t
 | Fichier | Rôle |
 |---|---|
 | `k8s/gateway.yaml` | `Gateway` (HTTP, port 80 de l'ingress gateway) ; `VirtualService` `location` : `/api/cars` → `cars`, `/api/reservations` → `reservations`, `/api/notifications` → `notifications` ; `VirtualService` `cars-internal` : délai et nouvelles tentatives des appels `reservations → cars` dans le mesh ; `DestinationRule` `cars` |
-| `k8s/cars-*.yaml`, `k8s/reservations-*.yaml`, `k8s/notifications-*.yaml` | Deployment (1 réplica, probes, ressources, labels `app`/`version`) et Service de chaque microservice |
+| `k8s/cars-*.yaml`, `k8s/reservations-*.yaml`, `k8s/notifications-*.yaml` | Deployment (probes, ressources, labels `app`/`version`, connexion à la base) et Service de chaque microservice |
 | `k8s/rabbitmq.yaml` | RabbitMQ en StatefulSet avec un volume persistant de 1 Gi (les queues durables survivent à un redémarrage du pod), Service AMQP (5672) et interface d'administration (15672) |
+| `k8s/postgres.yaml` | PostgreSQL 17 en StatefulSet avec un volume de 1 Gi ; script d'initialisation (ConfigMap) qui crée les bases `cars` et `reservations` et un utilisateur par base |
+| `k8s/mongodb.yaml` | MongoDB 8 en StatefulSet avec un volume de 1 Gi ; script d'initialisation qui crée l'utilisateur `notifications`, limité à sa base |
 
 Les autres chemins, dont `/actuator/*`, renvoient 404 à la gateway : la santé des pods reste interne au cluster.
 
-1 seul réplica par service tant que les données sont en mémoire : avec 2 pods `cars`, `reservations` pourrait lire une voiture sur un pod puis la marquer louée sur l'autre. Même chose pour `notifications`, dont les pods se partageraient les messages de la queue. Retour à 2 réplicas avec la base de données (palier 16).
+Réplicas : depuis que leurs données sont en base, les trois services peuvent tourner à plusieurs pods (`kubectl scale deployment cars --replicas=2`). Les pods `notifications` se partagent alors la queue, et l'idempotence tient grâce à MongoDB. Avec 2 pods `cars`, la `DestinationRule` écarte 30 s un pod qui enchaîne les erreurs 5xx (*outlier detection*), sans jamais écarter les deux.
+
+Les manifests restent à 1 réplica par défaut, pour ménager la mémoire de Minikube : avec Istio, trois services Java et trois bases, les 4,5 Go saturent si tout démarre en double (l'API Kubernetes ne répond plus : `TLS handshake timeout`). Pour la même raison :
+
+- les mises à jour remplacent les pods un par un (`maxSurge: 0`) au lieu de faire tourner l'ancienne et la nouvelle version côte à côte ;
+- une `startupProbe` laisse jusqu'à 5 minutes à chaque service et à chaque base pour démarrer. Sans elle, sur une machine chargée, la liveness tuait les pods Java avant la fin de leur démarrage, et ils redémarraient en boucle ;
+- les sondes attendent 5 s la réponse (`timeoutSeconds`, 1 s par défaut) : sur une machine chargée, un pod sain mais lent ne doit pas passer pour défaillant ;
+- les services Java démarrent avec `JAVA_TOOL_OPTIONS="-XX:TieredStopAtLevel=1 -XX:+UseSerialGC"` (compilation JIT simple, ramasse-miettes série). Mesuré sur `cars` : 2 à 2,6 fois moins de CPU pour démarrer (14 s → 5,4 s de CPU sur 4 cœurs), démarrage deux fois plus rapide sur un seul cœur. Le service est un peu moins optimisé ensuite, sans effet au trafic de ce projet.
+
+Le facteur limitant mesuré sur Minikube était le CPU, pas la mémoire : `load average` de 87 pour 4 cœurs, pods Java mettant plus d'une minute à démarrer, alors que la mémoire disponible restait de 1,9 Go.
 
 ### 1. Installer Istio (une seule fois)
 
 Télécharger `istioctl` (version 1.22 ou plus récente, pour l'API `networking.istio.io/v1`) : https://istio.io/latest/docs/setup/getting-started/#download
 
-Docker Desktop doit disposer d'au moins 5 Go de mémoire (Settings → Resources), sinon `minikube start` refuse la valeur demandée. Avec Istio, trois services Java et RabbitMQ, les 4,5 Go de Minikube sont tout juste suffisants : si des pods restent en `Pending`, voir `kubectl describe pod <nom>`. Sur macOS, `brew install istioctl` évite le blocage Gatekeeper du binaire téléchargé.
+Docker Desktop doit disposer d'au moins 5 Go de mémoire (Settings → Resources), sinon `minikube start` refuse la valeur demandée. Avec Istio, cinq pods Java, RabbitMQ, PostgreSQL et MongoDB, les 4,5 Go de Minikube sont justes : démarrer en deux temps (étape 3) et ne passer à 2 réplicas que le temps d'une démonstration. Sur macOS, `brew install istioctl` évite le blocage Gatekeeper du binaire téléchargé.
 
 ```bash
 minikube start --cpus=4 --memory=4608
@@ -206,25 +252,69 @@ istioctl install --set profile=demo -y
 kubectl -n istio-system get pods   # istiod et istio-ingressgateway en Running
 ```
 
-### 2. Créer les identifiants RabbitMQ (une seule fois)
+### 2. Créer les identifiants (une seule fois)
 
-Ils sont stockés dans un Secret Kubernetes, créé à la main pour qu'aucun mot de passe ne soit versionné dans Git :
+Ils sont stockés dans des Secrets Kubernetes, créés à la main pour qu'aucun mot de passe ne soit versionné dans Git. Les mots de passe sont générés au hasard ; personne n'a besoin de les connaître.
 
 ```bash
 kubectl create secret generic rabbitmq-credentials --from-literal=username=location --from-literal=password="$(openssl rand -hex 16)"
 ```
 
-RabbitMQ n'applique ces identifiants qu'au premier démarrage, quand son volume est vide. Pour en changer ensuite : `kubectl delete statefulset rabbitmq`, `kubectl delete pvc data-rabbitmq-0`, puis recréer le Secret et réappliquer.
+```bash
+kubectl create secret generic postgres-credentials --from-literal=admin-password="$(openssl rand -hex 16)" --from-literal=cars-password="$(openssl rand -hex 16)" --from-literal=reservations-password="$(openssl rand -hex 16)"
+```
+
+```bash
+kubectl create secret generic mongodb-credentials --from-literal=root-password="$(openssl rand -hex 16)" --from-literal=notifications-password="$(openssl rand -hex 16)"
+```
+
+RabbitMQ, PostgreSQL et MongoDB n'appliquent ces identifiants qu'au premier démarrage, quand leur volume est vide. Pour en changer ensuite, par exemple pour PostgreSQL : `kubectl delete statefulset postgres`, `kubectl delete pvc data-postgres-0`, puis recréer le Secret et réappliquer (les données sont perdues).
 
 ### 3. Activer l'injection du proxy Envoy et déployer
 
+Démarrer d'abord les bases et RabbitMQ, puis les services : tout lancer d'un coup sature Minikube.
+
 ```bash
 kubectl label namespace default istio-injection=enabled
-kubectl apply -f k8s/
-kubectl get pods            # attendre tous les pods en Running avec READY 2/2 (application + proxy)
 ```
 
-RabbitMQ met environ une minute à démarrer. En attendant, `reservations` et `notifications` journalisent des erreurs de connexion puis se reconnectent seuls.
+```bash
+kubectl apply -f k8s/postgres.yaml -f k8s/mongodb.yaml -f k8s/rabbitmq.yaml
+```
+
+```bash
+kubectl get pods            # attendre postgres-0, mongodb-0 et rabbitmq-0 en Running avec READY 2/2 (application + proxy)
+```
+
+```bash
+kubectl apply -f k8s/
+```
+
+```bash
+kubectl get pods            # attendre tous les pods en 2/2
+```
+
+Après un redémarrage de Minikube, tous les pods repartent en même temps. Si l'API ne répond plus (`TLS handshake timeout`), attendre une ou deux minutes ; sinon, mettre les services à zéro dès qu'elle répond, puis les relancer quand les bases sont prêtes :
+
+```bash
+kubectl scale deployment cars reservations notifications --replicas=0
+```
+
+```bash
+kubectl scale deployment cars reservations notifications --replicas=1
+```
+
+RabbitMQ met environ une minute à démarrer. En attendant, `reservations` et `notifications` journalisent des erreurs de connexion puis se reconnectent seuls. `cars` et `reservations` attendent aussi PostgreSQL (Flyway retente la connexion) ; un pod peut tout de même redémarrer une fois au premier déploiement.
+
+Démonstration de la montée en charge, puis retour à 1 réplica :
+
+```bash
+kubectl scale deployment cars reservations --replicas=2
+```
+
+```bash
+kubectl scale deployment cars reservations --replicas=1
+```
 
 `kubectl apply -f k8s/` échoue sur `gateway.yaml` (`no matches for kind "Gateway"`) si Istio n'est pas installé. Si des pods tournaient déjà avant le `label`, les recréer pour qu'ils reçoivent le proxy : `kubectl rollout restart deployment/cars`.
 
@@ -273,15 +363,30 @@ kubectl get secret rabbitmq-credentials -o jsonpath='{.data.password}' | base64 
 
 Onglets utiles : *Exchanges* → `location.events` (liaisons), *Queues* → `notifications.reservation-events` et sa `.dlq`.
 
+### 6. Regarder dans les bases
+
+```bash
+kubectl exec postgres-0 -c postgres -- psql -U postgres -d reservations -c 'select id, customer_name, status from reservation'
+kubectl exec postgres-0 -c postgres -- psql -U postgres -d reservations -c 'select id, event_type, published_at from outbox_event'
+kubectl exec postgres-0 -c postgres -- psql -U postgres -d cars -c 'select id, model, available from car'
+```
+
+```bash
+kubectl exec mongodb-0 -c mongodb -- sh -c 'mongosh -u admin -p "$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase admin --quiet notifications --eval "db.reservation_views.find()"'
+```
+
 Manipulations de démo :
 
 ```bash
 kubectl scale deployment/cars --replicas=0      # cars en panne : POST /api/reservations répond 503
 kubectl scale deployment/cars --replicas=1
+kubectl scale statefulset/rabbitmq --replicas=0 # RabbitMQ en panne : la réservation réussit, l'événement attend dans l'outbox
+kubectl scale statefulset/rabbitmq --replicas=1 # au retour de RabbitMQ, il est publié et la notification arrive
+kubectl delete pod -l app=reservations          # pods recréés : les réservations sont toujours là (PostgreSQL)
 kubectl scale deployment/notifications --replicas=0   # consommateur arrêté : les événements attendent dans la queue
 kubectl scale deployment/notifications --replicas=1   # au retour, il les traite
 kubectl logs deploy/notifications -c notifications    # messages envoyés aux clients
-kubectl set image deployment/cars cars=tt94/cars:1.0.1
+kubectl set image deployment/cars cars=tt94/cars:1.1.1
 kubectl rollout status deployment/cars
 kubectl rollout undo deployment/cars
 ```
@@ -292,9 +397,9 @@ kubectl rollout undo deployment/cars
 .
 ├── README.md
 ├── services/
-│   ├── cars/               microservice catalogue (Spring Boot + Dockerfile)
-│   ├── reservations/       microservice réservations : client REST de cars, publie les événements
-│   └── notifications/      microservice notifications : consomme les événements
+│   ├── cars/               microservice catalogue (Spring Boot + Dockerfile), base PostgreSQL
+│   ├── reservations/       microservice réservations : client REST de cars, outbox des événements, base PostgreSQL
+│   └── notifications/      microservice notifications : consomme les événements, projection MongoDB
 └── k8s/
     ├── cars-deployment.yaml
     ├── cars-service.yaml
@@ -303,5 +408,7 @@ kubectl rollout undo deployment/cars
     ├── notifications-deployment.yaml
     ├── notifications-service.yaml
     ├── rabbitmq.yaml       broker RabbitMQ (StatefulSet + volume + Service)
+    ├── postgres.yaml       PostgreSQL : bases cars et reservations (StatefulSet + volume + Service)
+    ├── mongodb.yaml        MongoDB : base notifications (StatefulSet + volume + Service)
     └── gateway.yaml        Gateway, VirtualService et DestinationRule Istio
 ```

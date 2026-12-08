@@ -2,12 +2,9 @@ package fr.efrei.reservations;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.hasSize;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.anyBoolean;
-import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyLong;
-import static org.mockito.ArgumentMatchers.anyString;
-import static org.mockito.ArgumentMatchers.argThat;
-import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.BDDMockito.willThrow;
 import static org.mockito.Mockito.never;
@@ -20,6 +17,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.util.List;
 import java.util.Optional;
 
 import org.junit.jupiter.api.Test;
@@ -27,6 +25,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
@@ -34,10 +33,11 @@ import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.web.client.ResourceAccessException;
 
 /**
- * Tests de l'API, avec le service cars et RabbitMQ simulés
- * (CarsClient et ReservationEventPublisher remplacés par des mocks).
+ * Tests de l'API sur la base H2 en mémoire, avec le service cars simulé (mock de
+ * CarsClient). Le relais de l'outbox est arrêté : on vérifie les événements
+ * enregistrés dans la table outbox_event, sans RabbitMQ.
  */
-@SpringBootTest
+@SpringBootTest(properties = "outbox.relay.enabled=false")
 @AutoConfigureMockMvc
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_EACH_TEST_METHOD)
 class ReservationControllerTests {
@@ -56,8 +56,18 @@ class ReservationControllerTests {
     @MockitoBean
     private CarsClient cars;
 
-    @MockitoBean
-    private ReservationEventPublisher events;
+    @Autowired
+    private JdbcClient jdbc;
+
+    /** Types des événements en attente dans l'outbox, dans l'ordre d'écriture. */
+    private List<String> outboxEvents() {
+        return jdbc.sql("select event_type from outbox_event order by id")
+                .query(String.class).list();
+    }
+
+    private List<Long> lockedCars() {
+        return jdbc.sql("select car_id from active_car_reservation").query(Long.class).list();
+    }
 
     private ResultActions reserve(long carId, LocalDate start, LocalDate end) throws Exception {
         return mvc.perform(post("/api/reservations")
@@ -80,8 +90,8 @@ class ReservationControllerTests {
                 .andExpect(jsonPath("$.status").value("CONFIRMED"));
 
         verify(cars).setAvailability(1L, false);
-        verify(events).publish(eq(ReservationEvent.CREATED),
-                argThat(r -> r.id() == 1L && r.status() == Reservation.Status.CONFIRMED));
+        assertThat(outboxEvents()).containsExactly(ReservationEvent.CREATED);
+        assertThat(lockedCars()).containsExactly(1L);
 
         mvc.perform(get("/api/reservations"))
                 .andExpect(status().isOk())
@@ -100,7 +110,24 @@ class ReservationControllerTests {
                 .andExpect(jsonPath("$.detail", containsString("déjà louée")));
 
         verify(cars, never()).setAvailability(anyLong(), anyBoolean());
-        verify(events, never()).publish(anyString(), any());
+        assertThat(outboxEvents()).isEmpty();
+    }
+
+    /**
+     * cars dit « disponible » les deux fois (deux réplicas qui lisent en même temps,
+     * ou cars pas encore à jour) : c'est le verrou en base qui refuse la seconde.
+     */
+    @Test
+    void refusesASecondActiveReservationOfTheSameCar() throws Exception {
+        given(cars.findCar(1L)).willReturn(Optional.of(CLIO));
+
+        reserve(1, START, END).andExpect(status().isCreated());
+        reserve(1, START.plusDays(10), END.plusDays(10))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.detail", containsString("déjà louée")));
+
+        mvc.perform(get("/api/reservations")).andExpect(jsonPath("$", hasSize(1)));
+        assertThat(outboxEvents()).containsExactly(ReservationEvent.CREATED);
     }
 
     @Test
@@ -146,8 +173,10 @@ class ReservationControllerTests {
 
         reserve(1, START, END).andExpect(status().isServiceUnavailable());
 
+        // Transaction annulée : ni réservation, ni verrou, ni événement
         mvc.perform(get("/api/reservations")).andExpect(jsonPath("$", hasSize(0)));
-        verify(events, never()).publish(anyString(), any());
+        assertThat(lockedCars()).isEmpty();
+        assertThat(outboxEvents()).isEmpty();
     }
 
     @Test
@@ -159,11 +188,15 @@ class ReservationControllerTests {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("CANCELLED"));
         verify(cars).setAvailability(1L, true);
-        verify(events).publish(eq(ReservationEvent.CANCELLED),
-                argThat(r -> r.id() == 1L && r.status() == Reservation.Status.CANCELLED));
+        assertThat(outboxEvents())
+                .containsExactly(ReservationEvent.CREATED, ReservationEvent.CANCELLED);
+        assertThat(lockedCars()).isEmpty();
 
         mvc.perform(post("/api/reservations/1/cancel")).andExpect(status().isConflict());
         mvc.perform(post("/api/reservations/42/cancel")).andExpect(status().isNotFound());
+
+        // La voiture libérée peut être réservée à nouveau
+        reserve(1, START, END).andExpect(status().isCreated());
     }
 
     @Test
