@@ -12,7 +12,7 @@ Remise le 7 février sur Moodle : code sur GitHub et mini rapport (explications,
 | 14/20 | Service `reservations`, qui appelle `cars` en REST à travers le service mesh | fait, testé sur Minikube |
 | 15/20 | Service `notifications`, relié à `reservations` par des événements RabbitMQ (`reservation.created`, `reservation.cancelled`) | fait, testé sur Minikube |
 | 16/20 | Bases de données : PostgreSQL pour `cars` et `reservations` (une base par service, pattern *outbox*), MongoDB pour la projection de `notifications` | fait, testé sur Minikube |
-| 18/20 | Sécurité du cluster : RBAC Kubernetes, mTLS via le service mesh, sécurité du registre d'images | à faire |
+| 18/20 | Sécurité du cluster : mTLS obligatoire et autorisations entre services (Istio), RBAC Kubernetes, conteneurs durcis, images épinglées et analysées | fait, à tester sur Minikube |
 | 20/20 | Déploiement dans un cloud et/ou cluster sécurisé | à faire |
 | Rendu | Mini rapport avec captures d'écran, rédigé à part et déposé en PDF sur Moodle | en cours, complété à chaque palier |
 
@@ -51,6 +51,26 @@ Trois microservices en Java 21 / Spring Boot 4, un broker RabbitMQ, une instance
 - **Pas de double location avec 2 réplicas** : la table `active_car_reservation` a pour clé primaire l'identifiant de la voiture. Si deux pods `reservations` réservent la même voiture au même instant, PostgreSQL fait attendre le second puis le refuse (409). Testé avec deux réservations simultanées sur un vrai PostgreSQL.
 - **Projection dans MongoDB** : `notifications` ne garde des événements que ce qui lui sert à s'adresser au client (nom, voiture, dates, prix, statut). L'identifiant de la voiture et la durée ne sont pas repris. La projection est mise à jour par chaque événement et se lit sans appeler `reservations` : `GET /api/notifications/reservations?customer=...`.
 - **Idempotence en base** : une notification a pour `_id` l'`eventId` de son événement. MongoDB refuse un second document avec le même `_id`, donc un événement reçu deux fois, même par deux pods différents, ne produit qu'une notification.
+
+## La sécurité du cluster (palier 18)
+
+| Mesure | Où | Effet |
+|---|---|---|
+| **mTLS obligatoire** | `k8s/securite-istio.yaml` (`PeerAuthentication` `STRICT`) | Tout le trafic entre pods est chiffré et authentifié par les proxys Envoy. Un pod hors du mesh ne peut plus joindre les services. |
+| **Tout refusé par défaut** | `k8s/securite-istio.yaml` (`AuthorizationPolicy`) | Chaque service n'accepte que ses clients légitimes, reconnus à leur compte de service : la gateway pour les chemins publics, `reservations` pour `GET`/`PATCH` sur `cars`, chaque service pour sa base, `reservations` et `notifications` pour RabbitMQ. |
+| **Un compte de service par pod**, sans jeton | chaque manifeste | Identité du pod dans le mesh. Aucun pod n'a de jeton d'accès à l'API Kubernetes : une application compromise ne peut pas piloter le cluster. |
+| **RBAC** | `k8s/rbac.yaml` | Deux rôles limités au namespace : `observateur` (consulter, sans lire les Secrets) et `deployeur` (changer l'image et le nombre de réplicas d'un Deployment, sans Secrets, `exec` ni suppression). |
+| **Conteneurs durcis** | `securityContext` | Services Java : utilisateur non root (1001), système de fichiers en lecture seule (`/tmp` seul en écriture), aucun privilège Linux, profil seccomp. Bases : images officielles qui démarrent en root pour préparer leurs fichiers puis passent sur leur utilisateur ; seuls les 5 privilèges nécessaires sont gardés, sans gain de privilège possible. |
+| **Images épinglées** | `image: …@sha256:…` | Kubernetes lance exactement l'image vérifiée, même si quelqu'un republie le même tag sur Docker Hub. |
+| **Registre** | compte Docker Hub | Double authentification, `docker login` avec un jeton d'accès (pas le mot de passe), analyse des vulnérabilités (Docker Scout ou Trivy). |
+
+Testé hors Kubernetes, avec Docker et les mêmes restrictions : `cars` démarre et répond en lecture seule sous l'uid 1001 ; PostgreSQL, MongoDB et RabbitMQ s'initialisent et redémarrent avec les 5 privilèges gardés, puis tournent sous leur propre utilisateur (non root).
+
+Limites connues :
+
+- Les ports internes d'Erlang de RabbitMQ (4369, 25672) restent hors du proxy, donc hors mTLS. Ils ne servent qu'aux outils d'administration dans le pod.
+- Pas de `NetworkPolicy` : le réseau par défaut de Minikube ne les applique pas. Le contrôle des flux est fait par Istio (`AuthorizationPolicy`), au niveau des proxys.
+- Les Secrets Kubernetes sont encodés en base64 dans etcd, pas chiffrés. Dans un cloud, on activerait le chiffrement d'etcd ou un gestionnaire de secrets.
 
 ## Le service `cars` (catalogue)
 
@@ -215,6 +235,26 @@ Versions du palier 16 : `cars` 1.1.0, `reservations` 1.2.0, `notifications` 1.1.
 
 Images publiques : `https://hub.docker.com/r/tt94/cars`, `https://hub.docker.com/r/tt94/reservations`, `https://hub.docker.com/r/tt94/notifications`
 
+Depuis le palier 18, les manifestes désignent chaque image par son empreinte (`tt94/cars:1.1.0@sha256:…`). Après avoir publié une nouvelle version, reporter sa nouvelle empreinte dans le manifeste :
+
+```bash
+docker buildx imagetools inspect tt94/cars:1.1.0 --format '{{json .Manifest.Digest}}'
+```
+
+Sécurité du registre (palier 18) :
+
+- Activer la double authentification sur Docker Hub (paramètres de sécurité du compte : https://hub.docker.com/settings/security).
+- Se connecter avec un jeton d'accès personnel en lecture et écriture, à la place du mot de passe : `docker login -u tt94`, puis coller le jeton.
+- Analyser les images avant de les déployer, avec Trivy (`brew install trivy`) :
+
+```bash
+trivy image --severity HIGH,CRITICAL tt94/cars:1.1.0
+```
+
+```bash
+trivy config k8s/
+```
+
 ## Déploiement dans Minikube, derrière la gateway Istio
 
 Les services ne sont pas exposés directement (Services `ClusterIP`) : tout le trafic externe entre par la gateway Istio.
@@ -226,6 +266,8 @@ Les services ne sont pas exposés directement (Services `ClusterIP`) : tout le t
 | `k8s/rabbitmq.yaml` | RabbitMQ en StatefulSet avec un volume persistant de 1 Gi (les queues durables survivent à un redémarrage du pod), Service AMQP (5672) et interface d'administration (15672) |
 | `k8s/postgres.yaml` | PostgreSQL 17 en StatefulSet avec un volume de 1 Gi ; script d'initialisation (ConfigMap) qui crée les bases `cars` et `reservations` et un utilisateur par base |
 | `k8s/mongodb.yaml` | MongoDB 8 en StatefulSet avec un volume de 1 Gi ; script d'initialisation qui crée l'utilisateur `notifications`, limité à sa base |
+| `k8s/securite-istio.yaml` | mTLS obligatoire (`PeerAuthentication`) et autorisations entre services (`AuthorizationPolicy`), tout étant refusé par défaut |
+| `k8s/rbac.yaml` | Comptes `observateur` et `deployeur`, leurs rôles et leurs liaisons (RBAC) |
 
 Les autres chemins, dont `/actuator/*`, renvoient 404 à la gateway : la santé des pods reste interne au cluster.
 
@@ -294,6 +336,8 @@ kubectl apply -f k8s/
 kubectl get pods            # attendre tous les pods en 2/2
 ```
 
+Sur un cluster déjà déployé au palier 16, les mêmes commandes suffisent : chaque pod est recréé avec son compte de service et ses restrictions, et Minikube télécharge les images désignées par leur empreinte. Les bases redémarrent une à une, et les services sont indisponibles pendant ce temps.
+
 Après un redémarrage de Minikube, tous les pods repartent en même temps. Si l'API ne répond plus (`TLS handshake timeout`), attendre une ou deux minutes ; sinon, mettre les services à zéro dès qu'elle répond, puis les relancer quand les bases sont prêtes :
 
 ```bash
@@ -349,7 +393,63 @@ curl <EXTERNAL-IP>/api/cars
 
 Vérifier la configuration Istio du namespace : `istioctl analyze`.
 
-### 5. Interface d'administration RabbitMQ
+### 5. Vérifier la sécurité (palier 18)
+
+Un pod hors du mesh (namespace sans proxy Envoy) est refusé par le mTLS obligatoire : la connexion est coupée.
+
+```bash
+kubectl create namespace hors-mesh
+```
+
+```bash
+kubectl -n hors-mesh run test --rm -it --restart=Never --image=curlimages/curl -- curl -sS -m 5 http://cars.default:8080/api/cars
+```
+
+Un pod dans le mesh, mais qui n'est pas un client autorisé (compte de service `default`), reçoit 403 `RBAC: access denied` :
+
+```bash
+kubectl run test --image=curlimages/curl --restart=Never --command -- sleep 3600
+```
+
+```bash
+kubectl wait --for=condition=Ready pod/test --timeout=120s
+```
+
+```bash
+kubectl exec test -c test -- curl -sS -m 5 http://cars:8080/api/cars
+```
+
+```bash
+kubectl delete pod test
+```
+
+Les droits des comptes RBAC (réponses attendues : yes, no, yes, no, no) :
+
+```bash
+kubectl auth can-i list pods --as=system:serviceaccount:default:observateur
+kubectl auth can-i get secrets --as=system:serviceaccount:default:observateur
+kubectl auth can-i patch deployments --as=system:serviceaccount:default:deployeur
+kubectl auth can-i create pods/exec --as=system:serviceaccount:default:deployeur
+kubectl auth can-i delete statefulsets --as=system:serviceaccount:default:deployeur
+```
+
+Le conteneur `cars` tourne sans root, en lecture seule :
+
+```bash
+kubectl exec deploy/cars -c cars -- id
+```
+
+```bash
+kubectl exec deploy/cars -c cars -- touch /app/test   # Read-only file system
+```
+
+Le mTLS vu par Istio (`STRICT` sur chaque port) :
+
+```bash
+istioctl x describe pod $(kubectl get pod -l app=cars -o jsonpath='{.items[0].metadata.name}')
+```
+
+### 6. Interface d'administration RabbitMQ
 
 ```bash
 kubectl port-forward svc/rabbitmq 15672:15672
@@ -363,7 +463,7 @@ kubectl get secret rabbitmq-credentials -o jsonpath='{.data.password}' | base64 
 
 Onglets utiles : *Exchanges* → `location.events` (liaisons), *Queues* → `notifications.reservation-events` et sa `.dlq`.
 
-### 6. Regarder dans les bases
+### 7. Regarder dans les bases
 
 ```bash
 kubectl exec postgres-0 -c postgres -- psql -U postgres -d reservations -c 'select id, customer_name, status from reservation'
@@ -410,5 +510,7 @@ kubectl rollout undo deployment/cars
     ├── rabbitmq.yaml       broker RabbitMQ (StatefulSet + volume + Service)
     ├── postgres.yaml       PostgreSQL : bases cars et reservations (StatefulSet + volume + Service)
     ├── mongodb.yaml        MongoDB : base notifications (StatefulSet + volume + Service)
-    └── gateway.yaml        Gateway, VirtualService et DestinationRule Istio
+    ├── gateway.yaml        Gateway, VirtualService et DestinationRule Istio
+    ├── securite-istio.yaml mTLS obligatoire et autorisations entre services
+    └── rbac.yaml           comptes observateur et deployeur, rôles et liaisons
 ```

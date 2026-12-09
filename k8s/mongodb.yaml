@@ -35,6 +35,18 @@ data:
       roles: [{ role: "readWrite", db: "notifications" }]
     });
 ---
+# Compte de service propre à mongodb (palier 18). Il donne au pod son identité
+# dans le service mesh : les AuthorizationPolicy Istio (securite-istio.yaml)
+# autorisent ou refusent les connexions selon ce compte. Aucun jeton d'accès à
+# l'API Kubernetes n'est monté : le pod n'en a pas besoin.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mongodb
+  labels:
+    app: mongodb
+automountServiceAccountToken: false
+---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -53,10 +65,23 @@ spec:
         app: mongodb
         version: v1
     spec:
+      serviceAccountName: mongodb
+      automountServiceAccountToken: false
       containers:
         - name: mongodb
-          image: mongo:8.0
+          image: mongo:8.0@sha256:c64925bc6136f6046740ea268a9d0e6a989121bbc4bb788c944520005c368fb6
           imagePullPolicy: IfNotPresent
+          # Conteneur durci (palier 18), dans la limite de l'image officielle : elle
+          # démarre en root pour préparer son dossier de données, puis passe sur son
+          # propre utilisateur. Seuls les privilèges nécessaires à ce passage sont
+          # gardés ; aucun gain de privilège n'est possible ensuite.
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
+            seccompProfile:
+              type: RuntimeDefault
           # Cache limité à 256 Mo : par défaut MongoDB en prend la moitié de la
           # mémoire de la machine, sans tenir compte de la limite du conteneur
           args: ["--wiredTigerCacheSizeGB", "0.25"]

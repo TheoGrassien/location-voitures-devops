@@ -49,6 +49,18 @@ data:
     REVOKE ALL ON DATABASE reservations FROM PUBLIC;
     SQL
 ---
+# Compte de service propre à postgres (palier 18). Il donne au pod son identité
+# dans le service mesh : les AuthorizationPolicy Istio (securite-istio.yaml)
+# autorisent ou refusent les connexions selon ce compte. Aucun jeton d'accès à
+# l'API Kubernetes n'est monté : le pod n'en a pas besoin.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: postgres
+  labels:
+    app: postgres
+automountServiceAccountToken: false
+---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -67,10 +79,23 @@ spec:
         app: postgres
         version: v1
     spec:
+      serviceAccountName: postgres
+      automountServiceAccountToken: false
       containers:
         - name: postgres
-          image: postgres:17-alpine
+          image: postgres:17-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0
           imagePullPolicy: IfNotPresent
+          # Conteneur durci (palier 18), dans la limite de l'image officielle : elle
+          # démarre en root pour préparer son dossier de données, puis passe sur son
+          # propre utilisateur. Seuls les privilèges nécessaires à ce passage sont
+          # gardés ; aucun gain de privilège n'est possible ensuite.
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
+            seccompProfile:
+              type: RuntimeDefault
           ports:
             - containerPort: 5432
           env:

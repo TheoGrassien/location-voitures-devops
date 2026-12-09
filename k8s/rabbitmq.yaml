@@ -26,6 +26,18 @@ spec:
       port: 15672
       targetPort: 15672
 ---
+# Compte de service propre à rabbitmq (palier 18). Il donne au pod son identité
+# dans le service mesh : les AuthorizationPolicy Istio (securite-istio.yaml)
+# autorisent ou refusent les connexions selon ce compte. Aucun jeton d'accès à
+# l'API Kubernetes n'est monté : le pod n'en a pas besoin.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: rabbitmq
+  labels:
+    app: rabbitmq
+automountServiceAccountToken: false
+---
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -49,10 +61,23 @@ spec:
         traffic.sidecar.istio.io/excludeInboundPorts: "4369,25672"
         traffic.sidecar.istio.io/excludeOutboundPorts: "4369,25672"
     spec:
+      serviceAccountName: rabbitmq
+      automountServiceAccountToken: false
       containers:
         - name: rabbitmq
-          image: rabbitmq:4.1-management
+          image: rabbitmq:4.1-management@sha256:8544248931ca3c51b79ca06378b4124b567541e700f69ee257f649d53d42eb9b
           imagePullPolicy: IfNotPresent
+          # Conteneur durci (palier 18), dans la limite de l'image officielle : elle
+          # démarre en root pour préparer son dossier de données, puis passe sur son
+          # propre utilisateur. Seuls les privilèges nécessaires à ce passage sont
+          # gardés ; aucun gain de privilège n'est possible ensuite.
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
+            seccompProfile:
+              type: RuntimeDefault
           ports:
             - containerPort: 5672
             - containerPort: 15672
