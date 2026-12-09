@@ -1,0 +1,2 @@
+# Outils Python du dépôt (scripts et tests d'intégration), pas de dépendance applicative
+ruff==0.17.6

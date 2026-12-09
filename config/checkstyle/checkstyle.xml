@@ -1,0 +1,52 @@
+<?xml version="1.0"?>
+<!DOCTYPE module PUBLIC
+        "-//Checkstyle//DTD Checkstyle Configuration 1.3//EN"
+        "https://checkstyle.org/dtds/configuration_1_3.dtd">
+
+<!--
+  Règles communes aux trois microservices (TP 01, porte qualité Java).
+  Volontairement courtes : chaque règle détecte un vrai risque de bug ou de
+  relecture difficile, pas une préférence de style.
+-->
+<module name="Checker">
+    <property name="charset" value="UTF-8"/>
+    <property name="severity" value="error"/>
+
+    <!-- Lignes lisibles dans une revue de PR, sans compter package et imports -->
+    <module name="LineLength">
+        <property name="fileExtensions" value="java"/>
+        <property name="max" value="140"/>
+        <property name="ignorePattern" value="^package.*|^import.*"/>
+    </module>
+
+    <!-- Pas de tabulation : l'indentation reste la même dans tous les éditeurs -->
+    <module name="FileTabCharacter">
+        <property name="fileExtensions" value="java"/>
+    </module>
+
+    <module name="TreeWalker">
+        <!-- Imports -->
+        <module name="UnusedImports"/>
+        <module name="RedundantImport"/>
+        <module name="AvoidStarImport">
+            <!-- import static org.mockito.Mockito.* est l'usage courant dans les tests -->
+            <property name="allowStaticMemberImports" value="true"/>
+        </module>
+
+        <!-- Blocs et instructions -->
+        <module name="NeedBraces"/>
+        <module name="EmptyStatement"/>
+        <module name="EmptyBlock">
+            <property name="option" value="text"/>
+        </module>
+        <module name="OneStatementPerLine"/>
+        <module name="FallThrough"/>
+        <module name="MissingSwitchDefault"/>
+
+        <!-- Erreurs classiques -->
+        <module name="EqualsHashCode"/>
+        <module name="StringLiteralEquality"/>
+        <module name="SimplifyBooleanExpression"/>
+        <module name="SimplifyBooleanReturn"/>
+    </module>
+</module>
