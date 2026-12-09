@@ -32,23 +32,8 @@ jobs:
     name: Java tests
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    services:
-      # Broker réel pour les tests @RabbitAvailable de notifications (ignorés sans broker)
-      rabbitmq:
-        image: rabbitmq:4.1-management@sha256:8544248931ca3c51b79ca06378b4124b567541e700f69ee257f649d53d42eb9b
-        env:
-          RABBITMQ_DEFAULT_USER: ci
-          RABBITMQ_DEFAULT_PASS: ci
-        ports:
-          - 5672:5672
-        options: >-
-          --health-cmd "rabbitmq-diagnostics -q check_port_connectivity"
-          --health-interval 5s --health-timeout 10s --health-retries 20
-    env:
-      SPRING_RABBITMQ_USERNAME: ci
-      SPRING_RABBITMQ_PASSWORD: ci
-      RABBITMQ_SERVER_USER: ci
-      RABBITMQ_SERVER_PASSWORD: ci
+    # Les tests d'intégration (PostgreSQL, MongoDB, RabbitMQ) démarrent leurs
+    # propres conteneurs avec Testcontainers : Docker est présent sur le runner.
 
     steps:
       - name: Checkout code

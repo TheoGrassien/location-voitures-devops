@@ -36,6 +36,7 @@ python3 scripts/devops.py compose-test  # graphe Compose : scénario nominal pui
 | Un workflow par service | [`ci-cars.yml`](.github/workflows/ci-cars.yml), [`ci-reservations.yml`](.github/workflows/ci-reservations.yml), [`ci-notifications.yml`](.github/workflows/ci-notifications.yml) |
 | Porte qualité Java (Checkstyle) | [`config/checkstyle/checkstyle.xml`](config/checkstyle/checkstyle.xml) (imports inutilisés, accolades obligatoires, instructions vides, longueur de ligne, tabulations, `switch` sans `default`…) ; plugin `maven-checkstyle-plugin` dans chaque `pom.xml` ([exemple](services/cars/pom.xml)) ; `./mvnw checkstyle:check` |
 | Porte qualité Python (Ruff, familles `E`, `F`, `I`, plus `W`, `B`, `UP`) | [`pyproject.toml`](pyproject.toml), [`requirements-dev.txt`](requirements-dev.txt), job `Python quality` de [`ci-repository.yml`](.github/workflows/ci-repository.yml) : le seul code Python du dépôt est l'outillage (script local, tests d'intégration) |
+| Tests réels en CI | `./mvnw clean test` : les tests Testcontainers (PostgreSQL, MongoDB, RabbitMQ) tournent sur le runner, qui dispose de Docker, au lieu d'être ignorés |
 | Rapports téléchargeables même en cas d'échec | `actions/upload-artifact` avec `if: always()` et 7 jours de rétention : `<service>-test-reports` (Surefire), `<service>-checkstyle-report` |
 | Timeouts, permissions minimales, cache, annulation des exécutions obsolètes | `timeout-minutes` sur chaque job ; `permissions: contents: read` par défaut, droits élargis job par job ; `cache: maven` de `setup-java` et cache Buildx `type=gha` ; `concurrency` + `cancel-in-progress` |
 | Aucune publication depuis une PR | `push` de l'image seulement si `push` sur `main` (variable `PUBLISH`) ; les PR construisent l'image sans la pousser |
@@ -54,7 +55,7 @@ Secret exposé, trois gestes différents : supprimer la ligne ne retire pas le s
 | Exigence | Mise en place |
 |---|---|
 | Actions GitHub épinglées par SHA complet, version lisible en commentaire | tous les fichiers de [`.github/workflows/`](.github/workflows/) |
-| Images de base épinglées par digest (tag conservé) | `FROM eclipse-temurin:21-jdk@sha256:…` dans les [Dockerfile](services/cars/Dockerfile) ; RabbitMQ par digest dans [`docker-compose.yml`](docker-compose.yml) et dans le conteneur de service des tests |
+| Images de base épinglées par digest (tag conservé) | `FROM eclipse-temurin:21-jdk@sha256:…` dans les [Dockerfile](services/cars/Dockerfile) ; PostgreSQL, MongoDB et RabbitMQ par digest dans [`docker-compose.yml`](docker-compose.yml) (mêmes digests que `k8s/`) |
 | Mises à jour par PR ordinaires | [`.github/dependabot.yml`](.github/dependabot.yml) : `github-actions`, `docker` (3 Dockerfiles groupés), `docker-compose`, `maven` |
 | Politique locale | `python3 scripts/devops.py supply-chain-policy` ([`scripts/devops.py`](scripts/devops.py)) : échoue sur une action sans SHA ou une image sans digest ; aussi exécutée en CI (job `Supply-chain policy`) |
 | Revue des dépendances d'une PR, seuil `high` | [`ci-dependencies.yml`](.github/workflows/ci-dependencies.yml) |
@@ -87,8 +88,8 @@ Le projet avait déjà la communication REST `reservations → cars` (paliers 14
 | Client HTTP configurable avec délais | [`CarsClientConfig`](services/reservations/src/main/java/fr/efrei/reservations/CarsClientConfig.java) et [`application.properties`](services/reservations/src/main/resources/application.properties) : `cars.url`, `cars.connect-timeout=2s`, `cars.read-timeout=5s` |
 | Indisponibilité → 503, sans valeur par défaut | [`CarsUnavailableException`](services/reservations/src/main/java/fr/efrei/reservations/CarsUnavailableException.java) |
 | Tests du client et du contrôleur | [`CarsClientTests`](services/reservations/src/test/java/fr/efrei/reservations/CarsClientTests.java) (`MockRestServiceServer`), [`ReservationControllerTests`](services/reservations/src/test/java/fr/efrei/reservations/ReservationControllerTests.java) |
-| Réseau Compose par nom de service, attente de santé réelle | [`docker-compose.yml`](docker-compose.yml) : `CARS_URL=http://cars:8080`, `SPRING_RABBITMQ_HOST=rabbitmq`, `healthcheck` sur la readiness Spring et sur RabbitMQ, `depends_on: condition: service_healthy` ; ni IP fixe ni `container_name` |
-| Tests boîte noire, bibliothèque standard | [`tests/integration/test_inter_service.py`](tests/integration/test_inter_service.py) : réservation (prix calculé depuis `cars`, voiture louée), notification reçue via RabbitMQ, 409, annulation, 422, 400 |
+| Réseau Compose par nom de service, attente de santé réelle | [`docker-compose.yml`](docker-compose.yml) : `CARS_URL=http://cars:8080`, `jdbc:postgresql://postgres:5432/…`, `mongodb://…@mongodb:27017`, `SPRING_RABBITMQ_HOST=rabbitmq` ; une base et un rôle par service comme dans Kubernetes ([`compose/`](compose/)) ; `healthcheck` sur la readiness Spring (base incluse), PostgreSQL, MongoDB et RabbitMQ, `depends_on: condition: service_healthy` ; ni IP fixe ni `container_name` |
+| Tests boîte noire, bibliothèque standard | [`tests/integration/test_inter_service.py`](tests/integration/test_inter_service.py) : réservation (prix calculé depuis `cars`, voiture louée), notification reçue via l'outbox, RabbitMQ et MongoDB, 409, annulation, 422, 400 |
 | Scénario dégradé | `python3 scripts/devops.py degraded`, `cars` arrêté : 503 en 2 s et aucune réservation enregistrée |
 | Contrôle CI et journaux conservés | [`ci-integration.yml`](.github/workflows/ci-integration.yml) : `up --wait`, tests nominaux, `stop cars`, test dégradé, `docker compose logs` téléversés avec `if: always()`, `down` avec `if: always()` |
 
@@ -307,15 +308,15 @@ Tests de chaque service : `./mvnw test`. Les tests d'API tournent sur H2 ; ceux 
 
 ## Lancer avec Docker Compose
 
-Les trois services et RabbitMQ, avec les mêmes images que dans Kubernetes :
+Les trois services, PostgreSQL, MongoDB et RabbitMQ, configurés comme dans Kubernetes (une base et un rôle par service) :
 
 ```bash
 docker compose up --build --detach --wait   # cars :8080, reservations :8081, notifications :8082
 python3 scripts/devops.py integration
-docker compose down
+docker compose down --volumes
 ```
 
-Interface RabbitMQ sur http://localhost:15672 (`location` / `location-dev`, identifiants de développement local uniquement). Docker Desktop doit disposer d'assez de mémoire : arrêter Minikube (`minikube stop`) avant si besoin.
+Interface RabbitMQ sur http://localhost:15672 (`location` / `location-dev`). Les mots de passe de [`docker-compose.yml`](docker-compose.yml) sont des valeurs de développement local, surchargeables par variables d'environnement (`CARS_DB_PASSWORD`, `RABBITMQ_PASSWORD`…) ; ceux de Kubernetes restent dans des Secrets. Docker Desktop doit disposer d'assez de mémoire : arrêter Minikube (`minikube stop`) avant si besoin.
 
 ## Images Docker
 
@@ -603,6 +604,7 @@ kubectl rollout undo deployment/cars
 .
 ├── README.md
 ├── docker-compose.yml      environnement local complet (TP 03)
+├── compose/                scripts d'initialisation PostgreSQL et MongoDB pour Compose
 ├── pyproject.toml          configuration de Ruff (TP 01)
 ├── requirements-dev.txt    outils Python (Ruff)
 ├── .github/

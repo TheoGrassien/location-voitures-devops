@@ -1,21 +1,25 @@
-# Environnement local complet (TP 03) : les trois microservices et RabbitMQ.
+# Environnement local complet (TP 03) : les trois microservices, PostgreSQL,
+# MongoDB et RabbitMQ, configurés comme dans Kubernetes.
 #
 #   docker compose up --build --detach --wait
 #   python3 scripts/devops.py integration
-#   docker compose down
+#   docker compose down --volumes
 #
-# Les services se trouvent par leur nom (cars, rabbitmq) grâce au DNS du réseau
-# Compose, comme dans Kubernetes avec le DNS du cluster : ni adresse IP fixe, ni
-# container_name. Chaque service attend la santé réelle de ses dépendances
-# (condition: service_healthy), pas seulement le démarrage de leur processus.
+# Les services se trouvent par leur nom (cars, postgres, rabbitmq…) grâce au DNS
+# du réseau Compose, comme dans Kubernetes avec le DNS du cluster : ni adresse IP
+# fixe, ni container_name. Chaque service attend la santé réelle de ses
+# dépendances (condition: service_healthy), pas seulement leur démarrage.
+#
+# Les mots de passe ci-dessous sont des valeurs de développement local, surchargeables
+# par variables d'environnement ; ceux de Kubernetes sont dans des Secrets.
 
 x-spring-healthcheck: &spring-healthcheck
-  # Même endpoint que la readiness probe Kubernetes
+  # Même endpoint que la readiness probe Kubernetes (inclut la base de données)
   test: ["CMD", "curl", "--fail", "--silent", "http://localhost:8080/actuator/health/readiness"]
   interval: 5s
   timeout: 3s
-  retries: 20
-  start_period: 20s
+  retries: 30
+  start_period: 30s
 
 x-rabbitmq-client: &rabbitmq-client
   SPRING_RABBITMQ_HOST: rabbitmq
@@ -23,11 +27,40 @@ x-rabbitmq-client: &rabbitmq-client
   SPRING_RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-location-dev}
 
 services:
+  postgres:
+    image: postgres:17-alpine@sha256:cc4e2396139bef278ab10859a6c70354cdf388d845381a01ca0aadce12f104c0
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:-postgres-dev}
+      CARS_DB_PASSWORD: ${CARS_DB_PASSWORD:-cars-dev}
+      RESERVATIONS_DB_PASSWORD: ${RESERVATIONS_DB_PASSWORD:-reservations-dev}
+    volumes:
+      - ./compose/postgres-init.sh:/docker-entrypoint-initdb.d/01-bases-par-service.sh:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "--username", "postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  mongodb:
+    image: mongo:8.0@sha256:c64925bc6136f6046740ea268a9d0e6a989121bbc4bb788c944520005c368fb6
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: admin
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ROOT_PASSWORD:-mongo-dev}
+      NOTIFICATIONS_DB_PASSWORD: ${NOTIFICATIONS_DB_PASSWORD:-notifications-dev}
+    volumes:
+      - ./compose/mongo-init.js:/docker-entrypoint-initdb.d/01-utilisateur-notifications.js:ro
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
   rabbitmq:
     image: rabbitmq:4.1-management@sha256:8544248931ca3c51b79ca06378b4124b567541e700f69ee257f649d53d42eb9b
     environment:
-      # Identifiants de développement local uniquement. guest/guest est refusé
-      # par RabbitMQ pour les connexions qui ne viennent pas de localhost.
+      # guest/guest est refusé par RabbitMQ pour les connexions hors localhost
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USERNAME:-location}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-location-dev}
     ports:
@@ -44,6 +77,13 @@ services:
       context: ./services/cars
     ports:
       - "8080:8080"
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/cars
+      SPRING_DATASOURCE_USERNAME: cars
+      SPRING_DATASOURCE_PASSWORD: ${CARS_DB_PASSWORD:-cars-dev}
+    depends_on:
+      postgres:
+        condition: service_healthy
     healthcheck: *spring-healthcheck
 
   reservations:
@@ -56,8 +96,13 @@ services:
       # Dans le conteneur, localhost désigne reservations lui-même : on vise le
       # nom du service Compose
       CARS_URL: http://cars:8080
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/reservations
+      SPRING_DATASOURCE_USERNAME: reservations
+      SPRING_DATASOURCE_PASSWORD: ${RESERVATIONS_DB_PASSWORD:-reservations-dev}
     depends_on:
       cars:
+        condition: service_healthy
+      postgres:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
@@ -70,7 +115,10 @@ services:
       - "8082:8080"
     environment:
       <<: *rabbitmq-client
+      SPRING_MONGODB_URI: mongodb://notifications:${NOTIFICATIONS_DB_PASSWORD:-notifications-dev}@mongodb:27017/notifications
     depends_on:
+      mongodb:
+        condition: service_healthy
       rabbitmq:
         condition: service_healthy
     healthcheck: *spring-healthcheck
