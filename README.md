@@ -12,7 +12,7 @@ Remise le 7 février sur Moodle : code sur GitHub et mini rapport (explications,
 | 14/20 | Service `reservations`, qui appelle `cars` en REST à travers le service mesh | fait, testé sur Minikube |
 | 15/20 | Service `notifications`, relié à `reservations` par des événements RabbitMQ (`reservation.created`, `reservation.cancelled`) | fait, testé sur Minikube |
 | 16/20 | Bases de données : PostgreSQL pour `cars` et `reservations` (une base par service, pattern *outbox*), MongoDB pour la projection de `notifications` | fait, testé sur Minikube |
-| 18/20 | Sécurité du cluster : mTLS obligatoire et autorisations entre services (Istio), RBAC Kubernetes, conteneurs durcis, images épinglées et analysées | fait, à tester sur Minikube |
+| 18/20 | Sécurité du cluster : mTLS obligatoire et autorisations entre services (Istio), RBAC Kubernetes, conteneurs durcis, images épinglées et analysées | fait, testé sur Minikube |
 | 20/20 | Déploiement dans un cloud et/ou cluster sécurisé | à faire |
 | Rendu | Mini rapport avec captures d'écran, rédigé à part et déposé en PDF sur Moodle | en cours, complété à chaque palier |
 
@@ -64,12 +64,13 @@ Trois microservices en Java 21 / Spring Boot 4, un broker RabbitMQ, une instance
 | **Images épinglées** | `image: …@sha256:…` | Kubernetes lance exactement l'image vérifiée, même si quelqu'un republie le même tag sur Docker Hub. |
 | **Registre** | compte Docker Hub | Double authentification, `docker login` avec un jeton d'accès (pas le mot de passe), analyse des vulnérabilités (Docker Scout ou Trivy). |
 
-Testé hors Kubernetes, avec Docker et les mêmes restrictions : `cars` démarre et répond en lecture seule sous l'uid 1001 ; PostgreSQL, MongoDB et RabbitMQ s'initialisent et redémarrent avec les 5 privilèges gardés, puis tournent sous leur propre utilisateur (non root).
+Testé sur Minikube : tous les pods en `2/2` avec le mTLS `STRICT` ; un pod hors du mesh est coupé (`Connection reset by peer`) ; un pod du mesh non autorisé reçoit `RBAC: access denied` ; les 5 `kubectl auth can-i` donnent les réponses attendues ; `cars` tourne sous l'uid 1001 et ne peut pas écrire dans `/app`. Les bases s'initialisent et redémarrent avec les 5 privilèges gardés.
 
 Limites connues :
 
 - Les ports internes d'Erlang de RabbitMQ (4369, 25672) restent hors du proxy, donc hors mTLS. Ils ne servent qu'aux outils d'administration dans le pod.
 - Pas de `NetworkPolicy` : le réseau par défaut de Minikube ne les applique pas. Le contrôle des flux est fait par Istio (`AuthorizationPolicy`), au niveau des proxys.
+- Trivy (`tt94/cars:1.1.0`) : aucune vulnérabilité dans le `.jar`, mais 4 de gravité HIGH dans la `libc` de l'image de base Ubuntu 26.04, avec des versions corrigées disponibles. À corriger en reconstruisant les images sur une base à jour.
 - Les Secrets Kubernetes sont encodés en base64 dans etcd, pas chiffrés. Dans un cloud, on activerait le chiffrement d'etcd ou un gestionnaire de secrets.
 
 ## Le service `cars` (catalogue)
