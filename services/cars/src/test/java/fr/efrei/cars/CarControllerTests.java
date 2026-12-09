@@ -28,7 +28,7 @@ class CarControllerTests {
     void listsTheStartingCars() throws Exception {
         mvc.perform(get("/api/cars"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$", hasSize(4)))
+                .andExpect(jsonPath("$", hasSize(5)))
                 .andExpect(jsonPath("$[0].brand").value("Renault"));
     }
 
