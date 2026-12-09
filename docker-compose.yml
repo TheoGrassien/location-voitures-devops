@@ -1,0 +1,76 @@
+# Environnement local complet (TP 03) : les trois microservices et RabbitMQ.
+#
+#   docker compose up --build --detach --wait
+#   python3 scripts/devops.py integration
+#   docker compose down
+#
+# Les services se trouvent par leur nom (cars, rabbitmq) grâce au DNS du réseau
+# Compose, comme dans Kubernetes avec le DNS du cluster : ni adresse IP fixe, ni
+# container_name. Chaque service attend la santé réelle de ses dépendances
+# (condition: service_healthy), pas seulement le démarrage de leur processus.
+
+x-spring-healthcheck: &spring-healthcheck
+  # Même endpoint que la readiness probe Kubernetes
+  test: ["CMD", "curl", "--fail", "--silent", "http://localhost:8080/actuator/health/readiness"]
+  interval: 5s
+  timeout: 3s
+  retries: 20
+  start_period: 20s
+
+x-rabbitmq-client: &rabbitmq-client
+  SPRING_RABBITMQ_HOST: rabbitmq
+  SPRING_RABBITMQ_USERNAME: ${RABBITMQ_USERNAME:-location}
+  SPRING_RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-location-dev}
+
+services:
+  rabbitmq:
+    image: rabbitmq:4.1-management@sha256:8544248931ca3c51b79ca06378b4124b567541e700f69ee257f649d53d42eb9b
+    environment:
+      # Identifiants de développement local uniquement. guest/guest est refusé
+      # par RabbitMQ pour les connexions qui ne viennent pas de localhost.
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USERNAME:-location}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-location-dev}
+    ports:
+      - "15672:15672"   # interface d'administration
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 15s
+
+  cars:
+    build:
+      context: ./services/cars
+    ports:
+      - "8080:8080"
+    healthcheck: *spring-healthcheck
+
+  reservations:
+    build:
+      context: ./services/reservations
+    ports:
+      - "8081:8080"
+    environment:
+      <<: *rabbitmq-client
+      # Dans le conteneur, localhost désigne reservations lui-même : on vise le
+      # nom du service Compose
+      CARS_URL: http://cars:8080
+    depends_on:
+      cars:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck: *spring-healthcheck
+
+  notifications:
+    build:
+      context: ./services/notifications
+    ports:
+      - "8082:8080"
+    environment:
+      <<: *rabbitmq-client
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    healthcheck: *spring-healthcheck
