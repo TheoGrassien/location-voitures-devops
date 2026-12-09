@@ -3,3 +3,6 @@ target/
 .idea/
 .vscode/
 *.iml
+__pycache__/
+.venv/
+compose.log

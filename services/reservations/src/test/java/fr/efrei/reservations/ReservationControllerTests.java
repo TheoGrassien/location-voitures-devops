@@ -166,6 +166,18 @@ class ReservationControllerTests {
     }
 
     @Test
+    void answers502WhenCarsBreaksTheContract() throws Exception {
+        given(cars.findCar(1L)).willThrow(new CarsContractException(1L, List.of("pricePerDay")));
+
+        reserve(1, START, END)
+                .andExpect(status().isBadGateway())
+                .andExpect(jsonPath("$.detail", containsString("pricePerDay")));
+
+        mvc.perform(get("/api/reservations")).andExpect(jsonPath("$", hasSize(0)));
+        assertThat(outboxEvents()).isEmpty();
+    }
+
+    @Test
     void doesNotSaveTheReservationIfTheCarCannotBeMarkedRented() throws Exception {
         given(cars.findCar(1L)).willReturn(Optional.of(CLIO));
         willThrow(new CarsUnavailableException(new ResourceAccessException("timeout")))

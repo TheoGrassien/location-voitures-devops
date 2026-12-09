@@ -16,6 +16,109 @@ Remise le 7 février sur Moodle : code sur GitHub et mini rapport (explications,
 | 20/20 | Déploiement dans un cloud et/ou cluster sécurisé | à faire |
 | Rendu | Mini rapport avec captures d'écran, rédigé à part et déposé en PDF sur Moodle | en cours, complété à chaque palier |
 
+## DevOps & conteneurisation : les TP appliqués au projet
+
+Les TP du cours ([charroux/rental](https://github.com/charroux/rental), dossier `course/labs`) sont réalisés sur ce dépôt plutôt que sur l'application d'exemple. Pour chaque TP, les fichiers où trouver la mise en place.
+
+Les workflows tournent sur chaque pull request (sans filtre `paths`, pour que les contrôles requis existent toujours) et sur `main`. Une commande locale reproduit les portes tests + qualité + politique supply chain :
+
+```bash
+pip install -r requirements-dev.txt     # Ruff, une seule fois
+python3 scripts/devops.py verify        # s'arrête au premier échec, code de retour 1
+python3 scripts/devops.py compose-test  # graphe Compose : scénario nominal puis dégradé
+```
+
+### TP 01 : une CI observable et bloquante
+
+| Exigence | Mise en place |
+|---|---|
+| Tests, qualité et image séparés, image construite après les deux (`needs`) | [`.github/workflows/java-service.yml`](.github/workflows/java-service.yml) : jobs `Java tests`, `Java quality`, `Docker image`, partagés par les trois services via un workflow réutilisable |
+| Un workflow par service | [`ci-cars.yml`](.github/workflows/ci-cars.yml), [`ci-reservations.yml`](.github/workflows/ci-reservations.yml), [`ci-notifications.yml`](.github/workflows/ci-notifications.yml) |
+| Porte qualité Java (Checkstyle) | [`config/checkstyle/checkstyle.xml`](config/checkstyle/checkstyle.xml) (imports inutilisés, accolades obligatoires, instructions vides, longueur de ligne, tabulations, `switch` sans `default`…) ; plugin `maven-checkstyle-plugin` dans chaque `pom.xml` ([exemple](services/cars/pom.xml)) ; `./mvnw checkstyle:check` |
+| Porte qualité Python (Ruff, familles `E`, `F`, `I`, plus `W`, `B`, `UP`) | [`pyproject.toml`](pyproject.toml), [`requirements-dev.txt`](requirements-dev.txt), job `Python quality` de [`ci-repository.yml`](.github/workflows/ci-repository.yml) : le seul code Python du dépôt est l'outillage (script local, tests d'intégration) |
+| Tests réels en CI | `./mvnw clean test` : les tests Testcontainers (PostgreSQL, MongoDB, RabbitMQ) tournent sur le runner, qui dispose de Docker, au lieu d'être ignorés |
+| Rapports téléchargeables même en cas d'échec | `actions/upload-artifact` avec `if: always()` et 7 jours de rétention : `<service>-test-reports` (Surefire), `<service>-checkstyle-report` |
+| Timeouts, permissions minimales, cache, annulation des exécutions obsolètes | `timeout-minutes` sur chaque job ; `permissions: contents: read` par défaut, droits élargis job par job ; `cache: maven` de `setup-java` et cache Buildx `type=gha` ; `concurrency` + `cancel-in-progress` |
+| Téléchargements Maven fiables | Maven Central répondait HTTP 429 (limitation de débit) aux neuf jobs lancés à froid : la CI passe par le miroir officiel de Maven Central chez Google ([`.github/maven/settings.xml`](.github/maven/settings.xml), argument `MAVEN_MIRROR` des Dockerfile) ; rien ne change en local |
+| Aucune publication depuis une PR | `push` de l'image seulement si `push` sur `main` (variable `PUBLISH`) ; les PR construisent l'image sans la pousser |
+| Détection de secrets sur tout l'historique | [`ci-security.yml`](.github/workflows/ci-security.yml) : Gitleaks avec `fetch-depth: 0` |
+| Commande locale | [`scripts/devops.py`](scripts/devops.py) : `test`, `lint-java`, `lint-python`, `lint`, `verify` (choisit `mvnw.cmd` sous Windows) |
+| Protection de `main` | Réglage GitHub (Settings → Branches) : contrôles requis listés ci-dessous |
+
+Expérience d'échec (commits « échec volontaire » puis « rétablissement » de la PR #6) : l'assertion `hasSize(4)` de `CarControllerTests.listsTheStartingCars` passée à 5.
+
+1. Premier job en échec : `cars / Java tests` ; `cars / Java quality` réussit en parallèle, `cars / Docker image` et `cars / Supply chain` sont ignorés (`needs`).
+2. Ligne qui identifie la cause : `[ERROR]   CarControllerTests.listsTheStartingCars:31 JSON path "$"`.
+3. Le rapport structuré reste disponible : artefact `cars-test-reports` (XML Surefire), téléversé grâce à `if: always()`.
+4. Retour en 40 s environ entre le push et l'échec du job.
+
+Contrôles à rendre obligatoires sur `main` : `cars / Java tests`, `cars / Java quality`, `cars / Docker image` (idem pour `reservations` et `notifications`), `Python quality`, `Supply-chain policy`, `Secret detection`, `Dependency review`, `Inter-service integration`.
+
+Pourquoi pas de filtre `paths` sur `pull_request` : un workflow filtré ne démarre pas, donc ne produit aucun statut ; un contrôle requis qui n'arrive jamais bloque la PR indéfiniment. Le filtre n'est appliqué qu'au `push` sur `main`, où il évite de republier une image inchangée.
+
+Secret exposé, trois gestes différents : supprimer la ligne ne retire pas le secret de l'historique ; **révoquer** le secret (le régénérer chez le fournisseur) est la seule mesure qui le rend inutilisable, et vient en premier ; réécrire l'historique (`git filter-repo`) nettoie le dépôt, mais ne sert à rien seul, car le secret a pu être copié entre-temps.
+
+### TP 02 : produire et vérifier les preuves d'une image
+
+| Exigence | Mise en place |
+|---|---|
+| Actions GitHub épinglées par SHA complet, version lisible en commentaire | tous les fichiers de [`.github/workflows/`](.github/workflows/) |
+| Images de base épinglées par digest (tag conservé) | `FROM eclipse-temurin:21-jdk@sha256:…` dans les [Dockerfile](services/cars/Dockerfile) ; PostgreSQL, MongoDB et RabbitMQ par digest dans [`docker-compose.yml`](docker-compose.yml) (mêmes digests que `k8s/`) |
+| Mises à jour par PR ordinaires | [`.github/dependabot.yml`](.github/dependabot.yml) : `github-actions`, `docker` (3 Dockerfiles groupés), `docker-compose`, `maven` |
+| Politique locale | `python3 scripts/devops.py supply-chain-policy` ([`scripts/devops.py`](scripts/devops.py)) : échoue sur une action sans SHA ou une image sans digest ; aussi exécutée en CI (job `Supply-chain policy`) |
+| Revue des dépendances d'une PR, seuil `high` | [`ci-dependencies.yml`](.github/workflows/ci-dependencies.yml) ; nécessite le graphe de dépendances (Settings → Code security → Dependency graph), sinon l'API répond `Forbidden` |
+| Publication GHCR, identifiée par le digest sorti de Buildx | job `Docker image` : `ghcr.io/theograssien/location-voitures-devops/<service>`, amd64 + arm64 |
+| SBOM SPDX JSON par image (Syft) | job `Supply chain` : `anchore/sbom-action` sur `image@digest`, artefact `<service>-sbom.spdx.json` (7 jours) |
+| Signature Cosign sans clé | `cosign sign` avec l'identité OIDC du workflow, aucune clé ni secret |
+| Attestations de provenance et de SBOM | `actions/attest` (provenance, puis `sbom-path`), poussées dans le registre |
+| Vérification avant le scan | `cosign verify` (identité `…/.github/workflows/java-service.yml@refs/heads/main`), `gh attestation verify` limité au workflow signataire, puis au prédicat SPDX |
+| Scan du même digest | Trivy sur `image@digest` (jamais `latest`), SARIF envoyé dans Security → Code scanning, catégorie `trivy-<service>` |
+
+Le job `Supply chain` ne tourne qu'après publication sur `main`. Vérifier une image à la main :
+
+```bash
+IMAGE=ghcr.io/theograssien/location-voitures-devops/cars@sha256:<digest>
+cosign verify "$IMAGE" \
+  --certificate-identity https://github.com/TheoGrassien/location-voitures-devops/.github/workflows/java-service.yml@refs/heads/main \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+gh attestation verify "oci://$IMAGE" --repo TheoGrassien/location-voitures-devops --format json
+```
+
+La Dependency Review porte sur le **changement déclaré** par la PR (le delta du `pom.xml`), avant fusion. Trivy inspecte le **contenu réel** de l'image publiée, paquets Ubuntu du JRE compris, que la PR ne déclare pas.
+
+### TP 03 : faire communiquer les services
+
+Le projet avait déjà la communication REST `reservations → cars` (paliers 14-15) : client `RestClient` isolé, adresse et délais configurables, erreurs traduites en 503. Le TP ajoute l'environnement Compose et le test du graphe réel en CI.
+
+| Exigence | Mise en place |
+|---|---|
+| Contrat explicite et types de données | `GET`/`PATCH /api/cars/{id}` consommés par [`CarsClient`](services/reservations/src/main/java/fr/efrei/reservations/CarsClient.java), type [`Car`](services/reservations/src/main/java/fr/efrei/reservations/Car.java) ; événements versionnés ([contrat](#les-événements-palier-15)) |
+| Client HTTP configurable avec délais | [`CarsClientConfig`](services/reservations/src/main/java/fr/efrei/reservations/CarsClientConfig.java) et [`application.properties`](services/reservations/src/main/resources/application.properties) : `cars.url`, `cars.connect-timeout=2s`, `cars.read-timeout=5s` |
+| Indisponibilité → 503, sans valeur par défaut | [`CarsUnavailableException`](services/reservations/src/main/java/fr/efrei/reservations/CarsUnavailableException.java) |
+| Réponse hors contrat → 502 | [`CarsClient`](services/reservations/src/main/java/fr/efrei/reservations/CarsClient.java) vérifie les champs obligatoires et lève [`CarsContractException`](services/reservations/src/main/java/fr/efrei/reservations/CarsContractException.java) ; `available` est un `Boolean` pour qu'un champ absent ne vaille pas `false` |
+| Tests du client et du contrôleur | [`CarsClientTests`](services/reservations/src/test/java/fr/efrei/reservations/CarsClientTests.java) (`MockRestServiceServer`), [`ReservationControllerTests`](services/reservations/src/test/java/fr/efrei/reservations/ReservationControllerTests.java) |
+| Réseau Compose par nom de service, attente de santé réelle | [`docker-compose.yml`](docker-compose.yml) : `CARS_URL=http://cars:8080`, `jdbc:postgresql://postgres:5432/…`, `mongodb://…@mongodb:27017`, `SPRING_RABBITMQ_HOST=rabbitmq` ; une base et un rôle par service comme dans Kubernetes ([`compose/`](compose/)) ; `healthcheck` sur la readiness Spring (base incluse), PostgreSQL, MongoDB et RabbitMQ, `depends_on: condition: service_healthy` ; ni IP fixe ni `container_name` |
+| Tests boîte noire, bibliothèque standard | [`tests/integration/test_inter_service.py`](tests/integration/test_inter_service.py) : réservation (prix calculé depuis `cars`, voiture louée), notification reçue via l'outbox, RabbitMQ et MongoDB, 409, annulation, 422, 400 |
+| Scénario dégradé | `python3 scripts/devops.py degraded`, `cars` arrêté : 503 en 2 s et aucune réservation enregistrée |
+| Contrôle CI et journaux conservés | [`ci-integration.yml`](.github/workflows/ci-integration.yml) : `up --wait`, tests nominaux, `stop cars`, test dégradé, `docker compose logs` téléversés avec `if: always()`, `down` avec `if: always()` |
+
+Les deux délais : `connect-timeout` borne l'établissement de la connexion TCP (service arrêté, mauvaise adresse) ; `read-timeout` borne l'attente de la réponse une fois connecté (service lent ou bloqué).
+
+Diagnostiquer une rupture :
+
+```bash
+docker compose ps
+docker compose logs reservations cars
+docker compose exec reservations getent hosts cars
+```
+
+| Panne provoquée | Tests en échec | Code observé | Indice | Couche |
+|---|---|---|---|---|
+| `CARS_URL=http://carz:8080` (mauvais nom) | `lifecycle` et `unknown_car` | 503 au lieu de 201 et 422 | `detail` : « Le service cars ne répond pas » ; `getent hosts carz` ne résout rien | réseau (DNS) |
+| `reservations` attend `dailyPrice` au lieu de `pricePerDay` | `lifecycle` | avant correction : 500 ; après : 502 | avant : `NullPointerException … Car.pricePerDay() is null` dans les logs ; après : `detail` « Réponse invalide du service cars pour la voiture 1 : champ(s) absent(s) pricePerDay » | contrat |
+
+Ces deux pannes ont été provoquées et observées (images modifiées, hors dépôt). La seconde a révélé un défaut : une réponse de `cars` hors contrat donnait une 500 (NullPointerException), et un champ `available` absent aurait fait passer la voiture pour louée. Les tests unitaires ne le voyaient pas, car chaque côté teste sa propre copie du contrat. Corrigé : `CarsClient` valide la réponse et `reservations` répond 502 Bad Gateway avec le champ fautif, sans rien enregistrer ([tests](services/reservations/src/test/java/fr/efrei/reservations/CarsClientTests.java)).
+
 ## Architecture
 
 ```
@@ -108,6 +211,7 @@ Création d'une réservation, dans une transaction :
 | Voiture inconnue de `cars` | 422 |
 | Voiture déjà louée (ou réservée au même instant par un autre pod) | 409 |
 | `cars` injoignable ou trop lent (2 s pour se connecter, 5 s pour répondre) | 503, rien n'est enregistré |
+| Réponse de `cars` hors contrat (champ obligatoire absent) | 502, rien n'est enregistré |
 
 Les erreurs sont au format standard *Problem Details* (RFC 9457) : le message est dans le champ `detail`.
 
@@ -211,6 +315,18 @@ Tests de chaque service : `./mvnw test`. Les tests d'API tournent sur H2 ; ceux 
 | `cars` | 9 | API complète sur PostgreSQL |
 | `reservations` | 19 | deux réservations simultanées de la même voiture sur PostgreSQL ; outbox publiée dans RabbitMQ |
 | `notifications` | 15 | projection et idempotence sur MongoDB ; parcours RabbitMQ → MongoDB, dead-letter queue |
+
+## Lancer avec Docker Compose
+
+Les trois services, PostgreSQL, MongoDB et RabbitMQ, configurés comme dans Kubernetes (une base et un rôle par service) :
+
+```bash
+docker compose up --build --detach --wait   # cars :8080, reservations :8081, notifications :8082
+python3 scripts/devops.py integration
+docker compose down --volumes
+```
+
+Interface RabbitMQ sur http://localhost:15672 (`location` / `location-dev`). Les mots de passe de [`docker-compose.yml`](docker-compose.yml) sont des valeurs de développement local, surchargeables par variables d'environnement (`CARS_DB_PASSWORD`, `RABBITMQ_PASSWORD`…) ; ceux de Kubernetes restent dans des Secrets. Docker Desktop doit disposer d'assez de mémoire : arrêter Minikube (`minikube stop`) avant si besoin.
 
 ## Images Docker
 
@@ -497,6 +613,16 @@ kubectl rollout undo deployment/cars
 ```
 .
 ├── README.md
+├── docker-compose.yml      environnement local complet (TP 03)
+├── compose/                scripts d'initialisation PostgreSQL et MongoDB pour Compose
+├── pyproject.toml          configuration de Ruff (TP 01)
+├── requirements-dev.txt    outils Python (Ruff)
+├── .github/
+│   ├── workflows/          CI : java-service.yml (réutilisable), ci-*.yml
+│   └── dependabot.yml      mises à jour des références épinglées (TP 02)
+├── config/checkstyle/      règles Checkstyle communes (TP 01)
+├── scripts/devops.py       commandes locales : verify, supply-chain-policy, compose-test…
+├── tests/integration/      tests boîte noire du graphe Compose (TP 03)
 ├── services/
 │   ├── cars/               microservice catalogue (Spring Boot + Dockerfile), base PostgreSQL
 │   ├── reservations/       microservice réservations : client REST de cars, outbox des événements, base PostgreSQL

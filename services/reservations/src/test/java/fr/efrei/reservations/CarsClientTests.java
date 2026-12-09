@@ -63,6 +63,33 @@ class CarsClientTests {
     }
 
     @Test
+    void rejectsACarWithoutPriceInsteadOfComputingAWrongTotal() {
+        // Champ renommé côté cars : le contrat n'est plus respecté
+        server.expect(requestTo("http://cars:8080/api/cars/1"))
+                .andRespond(withSuccess("""
+                        {"id":1,"brand":"Renault","model":"Clio","licensePlate":"AA-123-AA",
+                         "dailyPrice":39.90,"available":true}
+                        """, MediaType.APPLICATION_JSON));
+
+        assertThatThrownBy(() -> client.findCar(1L))
+                .isInstanceOf(CarsContractException.class)
+                .hasMessageContaining("pricePerDay");
+    }
+
+    @Test
+    void rejectsACarWithoutAvailabilityInsteadOfAssumingItIsRented() {
+        server.expect(requestTo("http://cars:8080/api/cars/1"))
+                .andRespond(withSuccess("""
+                        {"id":1,"brand":"Renault","model":"Clio","licensePlate":"AA-123-AA",
+                         "pricePerDay":39.90}
+                        """, MediaType.APPLICATION_JSON));
+
+        assertThatThrownBy(() -> client.findCar(1L))
+                .isInstanceOf(CarsContractException.class)
+                .hasMessageContaining("available");
+    }
+
+    @Test
     void sendsTheAvailabilityPatch() {
         server.expect(requestTo("http://cars:8080/api/cars/1"))
                 .andExpect(method(HttpMethod.PATCH))

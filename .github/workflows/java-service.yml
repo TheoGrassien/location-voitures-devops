@@ -1,0 +1,256 @@
+# Pipeline commun aux trois microservices Java, appelé par ci-cars.yml,
+# ci-reservations.yml et ci-notifications.yml (workflow réutilisable).
+#
+#   Java tests ────┐
+#                  ├──▶ Docker image ──▶ Supply chain (main uniquement)
+#   Java quality ──┘
+#
+# TP 01 : tests et qualité séparés, rapports conservés, image construite après les deux.
+# TP 02 : actions épinglées par SHA, image publiée puis identifiée par son digest,
+#         signée (Cosign sans clé), attestée (provenance + SBOM), vérifiée, scannée.
+name: Java service
+
+on:
+  workflow_call:
+    inputs:
+      service:
+        description: Dossier du service dans services/ (cars, reservations, notifications)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  SERVICE_DIR: services/${{ inputs.service }}
+  REGISTRY: ghcr.io
+  # Publication seulement depuis main : jamais depuis une pull request
+  PUBLISH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+  # Maven Central limite le débit des runners (HTTP 429) : distribution Maven et
+  # dépendances passent par son miroir officiel chez Google (voir .github/maven)
+  MAVEN_MIRROR: https://maven-central.storage-download.googleapis.com/maven2
+  MVNW_REPOURL: https://maven-central.storage-download.googleapis.com/maven2
+  MAVEN_ARGS: --settings ${{ github.workspace }}/.github/maven/settings.xml
+
+jobs:
+  test:
+    name: Java tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Les tests d'intégration (PostgreSQL, MongoDB, RabbitMQ) démarrent leurs
+    # propres conteneurs avec Testcontainers : Docker est présent sur le runner.
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          java-version: '21'
+          distribution: temurin
+          cache: maven
+          cache-dependency-path: ${{ env.SERVICE_DIR }}/pom.xml
+
+      - name: Run tests
+        working-directory: ${{ env.SERVICE_DIR }}
+        run: ./mvnw -B --no-transfer-progress clean test
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.service }}-test-reports
+          path: ${{ env.SERVICE_DIR }}/target/surefire-reports/
+          if-no-files-found: error
+          retention-days: 7
+
+  quality:
+    name: Java quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          java-version: '21'
+          distribution: temurin
+          cache: maven
+          cache-dependency-path: ${{ env.SERVICE_DIR }}/pom.xml
+
+      - name: Run Checkstyle
+        working-directory: ${{ env.SERVICE_DIR }}
+        run: ./mvnw -B --no-transfer-progress checkstyle:check
+
+      - name: Upload quality report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.service }}-checkstyle-report
+          path: ${{ env.SERVICE_DIR }}/target/checkstyle-result.xml
+          if-no-files-found: error
+          retention-days: 7
+
+  image:
+    name: Docker image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: [test, quality]
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.name.outputs.image }}
+      digest: ${{ steps.build.outputs.digest }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Compute image name
+        id: name
+        # GHCR exige un nom en minuscules ; le propriétaire du dépôt en contient
+        run: echo "image=${REGISTRY}/${GITHUB_REPOSITORY,,}/${{ inputs.service }}" >> "$GITHUB_OUTPUT"
+
+      # amd64 pour un cluster cloud, arm64 pour Minikube sur un Mac Apple Silicon.
+      # Le .jar est compilé sur la plateforme native (BUILDPLATFORM) : seule la
+      # petite étape d'exécution passe par l'émulation QEMU.
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.name.outputs.image }}
+          tags: |
+            type=ref,event=pr
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push only from main
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ env.SERVICE_DIR }}
+          platforms: linux/amd64,linux/arm64
+          build-args: MAVEN_MIRROR=${{ env.MAVEN_MIRROR }}
+          push: ${{ env.PUBLISH == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ inputs.service }}
+          cache-to: type=gha,scope=${{ inputs.service }},mode=max
+
+      - name: Summarize image digest
+        if: env.PUBLISH == 'true'
+        run: |
+          {
+            echo "### Image ${{ inputs.service }}"
+            echo '```'
+            echo "${{ steps.name.outputs.image }}@${{ steps.build.outputs.digest }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  supply-chain:
+    name: Supply chain
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    needs: image
+    permissions:
+      contents: read
+      packages: write          # pousser signature et attestations à côté de l'image
+      id-token: write          # jeton OIDC du workflow : identité de signature sans clé
+      attestations: write
+      artifact-metadata: write
+      security-events: write   # rapport Trivy dans l'onglet Security
+    env:
+      # Tout ce job porte sur le même digest, jamais sur un tag mobile comme latest
+      IMAGE_REF: ${{ needs.image.outputs.image }}@${{ needs.image.outputs.digest }}
+
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign image by digest (keyless)
+        run: cosign sign --yes "$IMAGE_REF"
+
+      - name: Generate SPDX SBOM with Syft
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.IMAGE_REF }}
+          format: spdx-json
+          output-file: ${{ inputs.service }}-sbom.spdx.json
+          artifact-name: ${{ inputs.service }}-sbom.spdx.json
+          upload-artifact-retention: 7
+
+      - name: Attest build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.image.outputs.image }}
+          subject-digest: ${{ needs.image.outputs.digest }}
+          push-to-registry: true
+
+      - name: Attest SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.image.outputs.image }}
+          subject-digest: ${{ needs.image.outputs.digest }}
+          sbom-path: ${{ inputs.service }}-sbom.spdx.json
+          push-to-registry: true
+
+      - name: Verify signature and attestations
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Le certificat désigne le workflow qui a réellement signé : ce fichier
+          # réutilisable, sur la branche main
+          SIGNER_WORKFLOW: ${{ github.repository }}/.github/workflows/java-service.yml
+        run: |
+          cosign verify \
+            --certificate-identity "https://github.com/${SIGNER_WORKFLOW}@refs/heads/main" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "$IMAGE_REF"
+          gh attestation verify "oci://$IMAGE_REF" \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$SIGNER_WORKFLOW"
+          gh attestation verify "oci://$IMAGE_REF" \
+            --repo "$GITHUB_REPOSITORY" \
+            --predicate-type https://spdx.dev/Document/v2.3
+
+      - name: Scan the verified digest with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          image-ref: ${{ env.IMAGE_REF }}
+          format: sarif
+          output: trivy-${{ inputs.service }}.sarif
+
+      - name: Upload Trivy results to code scanning
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy-${{ inputs.service }}.sarif
+          category: trivy-${{ inputs.service }}

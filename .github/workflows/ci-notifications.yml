@@ -1,0 +1,39 @@
+name: CI - notifications
+
+on:
+  push:
+    branches: [main]
+    # Sur main, on ne reconstruit que si le service ou son pipeline a changé
+    paths:
+      - 'services/notifications/**'
+      - 'config/checkstyle/**'
+      - '.github/workflows/ci-notifications.yml'
+      - '.github/workflows/java-service.yml'
+  # Pas de filtre paths sur les PR : un workflow ignoré ne produit aucun contrôle,
+  # et un contrôle requis absent bloquerait la fusion indéfiniment
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Un nouveau push sur la même branche annule l'exécution devenue obsolète
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  notifications:
+    uses: ./.github/workflows/java-service.yml
+    with:
+      service: notifications
+    # Plafond des droits accordés au workflow réutilisable ; chaque job n'en
+    # reprend que ce dont il a besoin
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+      security-events: write
