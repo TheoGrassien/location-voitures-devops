@@ -1,0 +1,156 @@
+# Sécurité du service mesh (palier 18) : chiffrement et contrôle des accès entre
+# les pods du namespace default.
+#
+# 1. mTLS obligatoire : tout le trafic entre pods passe chiffré et authentifié par
+#    les proxys Envoy. Un client hors du mesh (pod sans proxy) est refusé.
+# 2. Tout est refusé par défaut, puis chaque service n'accepte que ses clients
+#    légitimes, reconnus à leur compte de service (identité du certificat mTLS) :
+#
+#    istio-ingressgateway ─▶ cars, reservations, notifications (chemins publics)
+#    reservations ─▶ cars (GET et PATCH sur /api/cars/*)
+#    cars, reservations ─▶ postgres          notifications ─▶ mongodb
+#    reservations, notifications ─▶ rabbitmq (AMQP)
+#
+# Les sondes de santé de Kubernetes ne sont pas concernées : Istio les fait passer
+# par son agent local, hors de ces règles. kubectl port-forward et kubectl exec non
+# plus (ils arrivent par l'intérieur du pod).
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: default
+  namespace: default
+spec:
+  mtls:
+    mode: STRICT
+---
+# Politique vide = aucune requête autorisée. Les politiques suivantes ouvrent
+# uniquement les flux nécessaires.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: tout-refuser
+  namespace: default
+spec: {}
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: cars
+  namespace: default
+spec:
+  selector:
+    matchLabels:
+      app: cars
+  action: ALLOW
+  rules:
+    # Clients externes, via la gateway
+    - from:
+        - source:
+            principals: ["cluster.local/ns/istio-system/sa/istio-ingressgateway-service-account"]
+      to:
+        - operation:
+            paths: ["/api/cars", "/api/cars/*"]
+    # reservations : lire une voiture et changer sa disponibilité, rien d'autre
+    - from:
+        - source:
+            principals: ["cluster.local/ns/default/sa/reservations"]
+      to:
+        - operation:
+            methods: ["GET", "PATCH"]
+            paths: ["/api/cars/*"]
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: reservations
+  namespace: default
+spec:
+  selector:
+    matchLabels:
+      app: reservations
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals: ["cluster.local/ns/istio-system/sa/istio-ingressgateway-service-account"]
+      to:
+        - operation:
+            paths: ["/api/reservations", "/api/reservations/*"]
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: notifications
+  namespace: default
+spec:
+  selector:
+    matchLabels:
+      app: notifications
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals: ["cluster.local/ns/istio-system/sa/istio-ingressgateway-service-account"]
+      to:
+        - operation:
+            paths: ["/api/notifications", "/api/notifications/*"]
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: postgres
+  namespace: default
+spec:
+  selector:
+    matchLabels:
+      app: postgres
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - "cluster.local/ns/default/sa/cars"
+              - "cluster.local/ns/default/sa/reservations"
+      to:
+        - operation:
+            ports: ["5432"]
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: mongodb
+  namespace: default
+spec:
+  selector:
+    matchLabels:
+      app: mongodb
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals: ["cluster.local/ns/default/sa/notifications"]
+      to:
+        - operation:
+            ports: ["27017"]
+---
+# AMQP uniquement. L'interface d'administration (15672) reste accessible par
+# kubectl port-forward, qui ne passe pas par le proxy.
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: rabbitmq
+  namespace: default
+spec:
+  selector:
+    matchLabels:
+      app: rabbitmq
+  action: ALLOW
+  rules:
+    - from:
+        - source:
+            principals:
+              - "cluster.local/ns/default/sa/reservations"
+              - "cluster.local/ns/default/sa/notifications"
+      to:
+        - operation:
+            ports: ["5672"]

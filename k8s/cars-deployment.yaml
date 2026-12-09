@@ -1,3 +1,15 @@
+# Compte de service propre à cars (palier 18). Il donne au pod son identité
+# dans le service mesh : les AuthorizationPolicy Istio (securite-istio.yaml)
+# autorisent ou refusent les connexions selon ce compte. Aucun jeton d'accès à
+# l'API Kubernetes n'est monté : le pod n'en a pas besoin.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: cars
+  labels:
+    app: cars
+automountServiceAccountToken: false
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -28,10 +40,24 @@ spec:
         # Labels app/version utilisés par Istio (métriques, Kiali, routage par version)
         version: v1
     spec:
+      serviceAccountName: cars
+      automountServiceAccountToken: false
       containers:
         - name: cars
-          image: tt94/cars:1.1.0
+          image: tt94/cars:1.1.0@sha256:50f5a46a9f0a1dbd6faa4f629114e49621e54834c6ae9b3e79207ad352f34c96
           imagePullPolicy: IfNotPresent
+          # Conteneur durci (palier 18) : utilisateur non root (uid 1001, créé dans le
+          # Dockerfile), système de fichiers en lecture seule, aucun privilège Linux,
+          # appels système filtrés par le profil seccomp par défaut du runtime.
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
           ports:
             - containerPort: 8080
           env:
@@ -78,3 +104,11 @@ spec:
               port: 8080
             periodSeconds: 10
             timeoutSeconds: 5
+          # Seul dossier en écriture : /tmp (Tomcat et la JVM y écrivent leurs fichiers temporaires)
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
