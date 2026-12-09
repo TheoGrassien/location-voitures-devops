@@ -64,7 +64,7 @@ Trois microservices en Java 21 / Spring Boot 4, un broker RabbitMQ, une instance
 | **Images épinglées** | `image: …@sha256:…` | Kubernetes lance exactement l'image vérifiée, même si quelqu'un republie le même tag sur Docker Hub. |
 | **Registre** | compte Docker Hub | Double authentification, `docker login` avec un jeton d'accès (pas le mot de passe), analyse des vulnérabilités (Docker Scout ou Trivy). |
 
-Testé sur Minikube : tous les pods en `2/2` avec le mTLS `STRICT` ; un pod hors du mesh est coupé (`Connection reset by peer`) ; un pod du mesh non autorisé reçoit `RBAC: access denied` ; les 5 `kubectl auth can-i` donnent les réponses attendues ; `cars` tourne sous l'uid 1001 et ne peut pas écrire dans `/app`. Les bases s'initialisent et redémarrent avec les 5 privilèges gardés.
+Testé sur Minikube : tous les pods en `2/2` avec le mTLS `STRICT` ; l'API marche toujours via la gateway (une annulation passe par `cars`, PostgreSQL, RabbitMQ et MongoDB) ; un pod hors du mesh est coupé (`Connection reset by peer`) ; un pod du mesh non autorisé reçoit `RBAC: access denied` ; les 5 `kubectl auth can-i` donnent les réponses attendues ; `cars` tourne sous l'uid 1001 et ne peut pas écrire dans `/app`. Les bases s'initialisent et redémarrent avec les 5 privilèges gardés.
 
 Limites connues :
 
