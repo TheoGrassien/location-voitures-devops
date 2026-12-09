@@ -1,0 +1,61 @@
+# Les références épinglées (SHA d'actions, digests d'images) ne bougent plus
+# toutes seules : Dependabot propose leur mise à jour dans des PR ordinaires,
+# qui passent par les mêmes contrôles que le reste du code (TP 02).
+version: 2
+
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Paris
+    open-pull-requests-limit: 5
+    groups:
+      actions-minor-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: docker
+    directories:
+      - /services/cars
+      - /services/reservations
+      - /services/notifications
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:15"
+      timezone: Europe/Paris
+    open-pull-requests-limit: 3
+    # Les trois services partagent la même image de base : une seule PR
+    groups:
+      base-images:
+        patterns: ["*"]
+    ignore:
+      # Changer de version majeure de Java est une migration à part entière
+      - dependency-name: eclipse-temurin
+        update-types: [version-update:semver-major]
+
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:30"
+      timezone: Europe/Paris
+    open-pull-requests-limit: 2
+
+  - package-ecosystem: maven
+    directories:
+      - /services/cars
+      - /services/reservations
+      - /services/notifications
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:45"
+      timezone: Europe/Paris
+    open-pull-requests-limit: 5
+    groups:
+      spring-boot:
+        patterns: ["org.springframework.boot*"]

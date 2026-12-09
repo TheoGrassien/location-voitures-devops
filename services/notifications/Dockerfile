@@ -1,7 +1,7 @@
 # --- Étape 1 : compilation du .jar avec le Maven wrapper du projet ---
 # Le .jar ne dépend pas de l'architecture : on compile toujours sur la plateforme
 # de la machine (BUILDPLATFORM), sans émulation, même pour une image amd64.
-FROM --platform=$BUILDPLATFORM eclipse-temurin:21-jdk AS build
+FROM --platform=$BUILDPLATFORM eclipse-temurin:21-jdk@sha256:e96f80a2a47215f3bab2927bbdae032cbd0bee7a402a5efd0a6b55e8dc55771a AS build
 WORKDIR /workspace
 
 # Les dépendances d'abord, pour profiter du cache Docker tant que le pom ne change pas
@@ -13,7 +13,7 @@ COPY src src
 RUN ./mvnw -B -q package -DskipTests && cp target/notifications-*.jar app.jar
 
 # --- Étape 2 : image d'exécution, qui ne contient que le JRE et le .jar ---
-FROM eclipse-temurin:21-jre
+FROM eclipse-temurin:21-jre@sha256:deee19a121792ea973a52def16ed7c845f981a594df0d6a2720023b0d1ea256b
 WORKDIR /app
 
 # Ne pas tourner en root dans le conteneur
