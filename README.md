@@ -39,10 +39,18 @@ python3 scripts/devops.py compose-test  # graphe Compose : scénario nominal pui
 | Tests réels en CI | `./mvnw clean test` : les tests Testcontainers (PostgreSQL, MongoDB, RabbitMQ) tournent sur le runner, qui dispose de Docker, au lieu d'être ignorés |
 | Rapports téléchargeables même en cas d'échec | `actions/upload-artifact` avec `if: always()` et 7 jours de rétention : `<service>-test-reports` (Surefire), `<service>-checkstyle-report` |
 | Timeouts, permissions minimales, cache, annulation des exécutions obsolètes | `timeout-minutes` sur chaque job ; `permissions: contents: read` par défaut, droits élargis job par job ; `cache: maven` de `setup-java` et cache Buildx `type=gha` ; `concurrency` + `cancel-in-progress` |
+| Téléchargements Maven fiables | Maven Central répondait HTTP 429 (limitation de débit) aux neuf jobs lancés à froid : la CI passe par le miroir officiel de Maven Central chez Google ([`.github/maven/settings.xml`](.github/maven/settings.xml), argument `MAVEN_MIRROR` des Dockerfile) ; rien ne change en local |
 | Aucune publication depuis une PR | `push` de l'image seulement si `push` sur `main` (variable `PUBLISH`) ; les PR construisent l'image sans la pousser |
 | Détection de secrets sur tout l'historique | [`ci-security.yml`](.github/workflows/ci-security.yml) : Gitleaks avec `fetch-depth: 0` |
 | Commande locale | [`scripts/devops.py`](scripts/devops.py) : `test`, `lint-java`, `lint-python`, `lint`, `verify` (choisit `mvnw.cmd` sous Windows) |
 | Protection de `main` | Réglage GitHub (Settings → Branches) : contrôles requis listés ci-dessous |
+
+Expérience d'échec (commits « échec volontaire » puis « rétablissement » de la PR #6) : l'assertion `hasSize(4)` de `CarControllerTests.listsTheStartingCars` passée à 5.
+
+1. Premier job en échec : `cars / Java tests` ; `cars / Java quality` réussit en parallèle, `cars / Docker image` et `cars / Supply chain` sont ignorés (`needs`).
+2. Ligne qui identifie la cause : `[ERROR]   CarControllerTests.listsTheStartingCars:31 JSON path "$"`.
+3. Le rapport structuré reste disponible : artefact `cars-test-reports` (XML Surefire), téléversé grâce à `if: always()`.
+4. Retour en 40 s environ entre le push et l'échec du job.
 
 Contrôles à rendre obligatoires sur `main` : `cars / Java tests`, `cars / Java quality`, `cars / Docker image` (idem pour `reservations` et `notifications`), `Python quality`, `Supply-chain policy`, `Secret detection`, `Dependency review`, `Inter-service integration`.
 
@@ -58,7 +66,7 @@ Secret exposé, trois gestes différents : supprimer la ligne ne retire pas le s
 | Images de base épinglées par digest (tag conservé) | `FROM eclipse-temurin:21-jdk@sha256:…` dans les [Dockerfile](services/cars/Dockerfile) ; PostgreSQL, MongoDB et RabbitMQ par digest dans [`docker-compose.yml`](docker-compose.yml) (mêmes digests que `k8s/`) |
 | Mises à jour par PR ordinaires | [`.github/dependabot.yml`](.github/dependabot.yml) : `github-actions`, `docker` (3 Dockerfiles groupés), `docker-compose`, `maven` |
 | Politique locale | `python3 scripts/devops.py supply-chain-policy` ([`scripts/devops.py`](scripts/devops.py)) : échoue sur une action sans SHA ou une image sans digest ; aussi exécutée en CI (job `Supply-chain policy`) |
-| Revue des dépendances d'une PR, seuil `high` | [`ci-dependencies.yml`](.github/workflows/ci-dependencies.yml) |
+| Revue des dépendances d'une PR, seuil `high` | [`ci-dependencies.yml`](.github/workflows/ci-dependencies.yml) ; nécessite le graphe de dépendances (Settings → Code security → Dependency graph), sinon l'API répond `Forbidden` |
 | Publication GHCR, identifiée par le digest sorti de Buildx | job `Docker image` : `ghcr.io/theograssien/location-voitures-devops/<service>`, amd64 + arm64 |
 | SBOM SPDX JSON par image (Syft) | job `Supply chain` : `anchore/sbom-action` sur `image@digest`, artefact `<service>-sbom.spdx.json` (7 jours) |
 | Signature Cosign sans clé | `cosign sign` avec l'identité OIDC du workflow, aucune clé ni secret |
