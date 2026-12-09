@@ -12,7 +12,9 @@ public record Car(
         String model,
         String licensePlate,
         BigDecimal pricePerDay,
-        boolean available) {
+        // Boolean et non boolean : un champ absent reste null et se détecte, au lieu
+        // de valoir false (la voiture paraîtrait louée)
+        Boolean available) {
 
     /** Libellé lisible, recopié dans la réservation : « Renault Clio (AA-123-AA) ». */
     public String label() {

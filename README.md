@@ -95,6 +95,7 @@ Le projet avait déjà la communication REST `reservations → cars` (paliers 14
 | Contrat explicite et types de données | `GET`/`PATCH /api/cars/{id}` consommés par [`CarsClient`](services/reservations/src/main/java/fr/efrei/reservations/CarsClient.java), type [`Car`](services/reservations/src/main/java/fr/efrei/reservations/Car.java) ; événements versionnés ([contrat](#les-événements-palier-15)) |
 | Client HTTP configurable avec délais | [`CarsClientConfig`](services/reservations/src/main/java/fr/efrei/reservations/CarsClientConfig.java) et [`application.properties`](services/reservations/src/main/resources/application.properties) : `cars.url`, `cars.connect-timeout=2s`, `cars.read-timeout=5s` |
 | Indisponibilité → 503, sans valeur par défaut | [`CarsUnavailableException`](services/reservations/src/main/java/fr/efrei/reservations/CarsUnavailableException.java) |
+| Réponse hors contrat → 502 | [`CarsClient`](services/reservations/src/main/java/fr/efrei/reservations/CarsClient.java) vérifie les champs obligatoires et lève [`CarsContractException`](services/reservations/src/main/java/fr/efrei/reservations/CarsContractException.java) ; `available` est un `Boolean` pour qu'un champ absent ne vaille pas `false` |
 | Tests du client et du contrôleur | [`CarsClientTests`](services/reservations/src/test/java/fr/efrei/reservations/CarsClientTests.java) (`MockRestServiceServer`), [`ReservationControllerTests`](services/reservations/src/test/java/fr/efrei/reservations/ReservationControllerTests.java) |
 | Réseau Compose par nom de service, attente de santé réelle | [`docker-compose.yml`](docker-compose.yml) : `CARS_URL=http://cars:8080`, `jdbc:postgresql://postgres:5432/…`, `mongodb://…@mongodb:27017`, `SPRING_RABBITMQ_HOST=rabbitmq` ; une base et un rôle par service comme dans Kubernetes ([`compose/`](compose/)) ; `healthcheck` sur la readiness Spring (base incluse), PostgreSQL, MongoDB et RabbitMQ, `depends_on: condition: service_healthy` ; ni IP fixe ni `container_name` |
 | Tests boîte noire, bibliothèque standard | [`tests/integration/test_inter_service.py`](tests/integration/test_inter_service.py) : réservation (prix calculé depuis `cars`, voiture louée), notification reçue via l'outbox, RabbitMQ et MongoDB, 409, annulation, 422, 400 |
@@ -114,9 +115,9 @@ docker compose exec reservations getent hosts cars
 | Panne provoquée | Tests en échec | Code observé | Indice | Couche |
 |---|---|---|---|---|
 | `CARS_URL=http://carz:8080` (mauvais nom) | `lifecycle` et `unknown_car` | 503 au lieu de 201 et 422 | `detail` : « Le service cars ne répond pas » ; `getent hosts carz` ne résout rien | réseau (DNS) |
-| `reservations` attend `dailyPrice` au lieu de `pricePerDay` | `lifecycle` | 500 au lieu de 201 | log de `reservations` : `NullPointerException … Car.pricePerDay() is null` | contrat |
+| `reservations` attend `dailyPrice` au lieu de `pricePerDay` | `lifecycle` | avant correction : 500 ; après : 502 | avant : `NullPointerException … Car.pricePerDay() is null` dans les logs ; après : `detail` « Réponse invalide du service cars pour la voiture 1 : champ(s) absent(s) pricePerDay » | contrat |
 
-Ces deux pannes ont été provoquées et observées (images modifiées, hors dépôt). La seconde montre une limite : une réponse de `cars` qui ne respecte pas le contrat donne une 500, et non une erreur explicite. Les tests unitaires ne la voient pas, car chaque côté teste sa propre copie du contrat ; seul le test du graphe réel la détecte.
+Ces deux pannes ont été provoquées et observées (images modifiées, hors dépôt). La seconde a révélé un défaut : une réponse de `cars` hors contrat donnait une 500 (NullPointerException), et un champ `available` absent aurait fait passer la voiture pour louée. Les tests unitaires ne le voyaient pas, car chaque côté teste sa propre copie du contrat. Corrigé : `CarsClient` valide la réponse et `reservations` répond 502 Bad Gateway avec le champ fautif, sans rien enregistrer ([tests](services/reservations/src/test/java/fr/efrei/reservations/CarsClientTests.java)).
 
 ## Architecture
 
@@ -210,6 +211,7 @@ Création d'une réservation, dans une transaction :
 | Voiture inconnue de `cars` | 422 |
 | Voiture déjà louée (ou réservée au même instant par un autre pod) | 409 |
 | `cars` injoignable ou trop lent (2 s pour se connecter, 5 s pour répondre) | 503, rien n'est enregistré |
+| Réponse de `cars` hors contrat (champ obligatoire absent) | 502, rien n'est enregistré |
 
 Les erreurs sont au format standard *Problem Details* (RFC 9457) : le message est dans le champ `detail`.
 
