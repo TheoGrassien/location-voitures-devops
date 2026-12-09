@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Réglages Maven de la CI uniquement. Maven Central limite le débit des runners
+  GitHub (HTTP 429) quand plusieurs jobs téléchargent en même temps : on passe par
+  le miroir officiel de Maven Central hébergé par Google, même contenu.
+  En local, rien ne change : ce fichier n'est utilisé que par les workflows.
+-->
+<settings xmlns="http://maven.apache.org/SETTINGS/1.2.0">
+  <mirrors>
+    <mirror>
+      <id>google-maven-central</id>
+      <mirrorOf>central</mirrorOf>
+      <url>https://maven-central.storage-download.googleapis.com/maven2</url>
+    </mirror>
+  </mirrors>
+</settings>

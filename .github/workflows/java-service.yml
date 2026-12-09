@@ -26,6 +26,11 @@ env:
   REGISTRY: ghcr.io
   # Publication seulement depuis main : jamais depuis une pull request
   PUBLISH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+  # Maven Central limite le débit des runners (HTTP 429) : distribution Maven et
+  # dépendances passent par son miroir officiel chez Google (voir .github/maven)
+  MAVEN_MIRROR: https://maven-central.storage-download.googleapis.com/maven2
+  MVNW_REPOURL: https://maven-central.storage-download.googleapis.com/maven2
+  MAVEN_ARGS: --settings ${{ github.workspace }}/.github/maven/settings.xml
 
 jobs:
   test:
@@ -144,6 +149,7 @@ jobs:
         with:
           context: ${{ env.SERVICE_DIR }}
           platforms: linux/amd64,linux/arm64
+          build-args: MAVEN_MIRROR=${{ env.MAVEN_MIRROR }}
           push: ${{ env.PUBLISH == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

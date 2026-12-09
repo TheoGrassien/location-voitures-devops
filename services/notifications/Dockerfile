@@ -7,7 +7,16 @@ WORKDIR /workspace
 # Les dépendances d'abord, pour profiter du cache Docker tant que le pom ne change pas
 COPY mvnw pom.xml ./
 COPY .mvn .mvn
-RUN chmod +x mvnw && ./mvnw -B -q dependency:go-offline
+# Miroir de Maven Central, facultatif : la CI le fournit (--build-arg) pour éviter
+# la limitation de débit de Maven Central ; en local, téléchargement direct
+ARG MAVEN_MIRROR=""
+RUN chmod +x mvnw \
+    && if [ -n "$MAVEN_MIRROR" ]; then \
+         mkdir -p ~/.m2 \
+         && printf '<settings><mirrors><mirror><id>mirror</id><mirrorOf>central</mirrorOf><url>%s</url></mirror></mirrors></settings>' "$MAVEN_MIRROR" > ~/.m2/settings.xml \
+         && export MVNW_REPOURL="$MAVEN_MIRROR"; \
+       fi \
+    && ./mvnw -B -q dependency:go-offline
 
 COPY src src
 RUN ./mvnw -B -q package -DskipTests && cp target/notifications-*.jar app.jar
